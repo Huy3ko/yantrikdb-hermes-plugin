@@ -24,11 +24,22 @@ Integrated (merged cleanly):
 | `feat/recall-scope-fields` | #110 | namespace/record_state per recall hit |
 | `feat/extraction-language-packs` | #129 | multilingual extractor — **opt-in**, default `legacy` |
 
-Excluded for now (conflict in `yantrikdb/__init__.py`, needs manual resolution):
+Integrated after contract-level resolution (not just conflict resolution):
 
-* `fix/lifecycle-request-identity` (#122) — prefetched blocks tied to a request
-* `feat/write-outcomes` (#127) — five write-outcome counters
-* `fix/skill-revision-and-outcomes` (#114) — conflicts with #115 in `embedded.py`/tests
+* `fix/lifecycle-request-identity` (#122) — both sides rewrote `_run_maintenance`;
+  the resolution keeps #122's control flow (stats/ok, transient vs permanent,
+  shutdown gate), #117's native cycle behind a capability probe, and #111's
+  diagnostics block inside the same `try`. 651 tests.
+* `feat/write-outcomes` (#127) — six hunks in the write path; counters placed
+  *after* #122's `_live()` guard, #126's no-latch semantics kept, #129's
+  provenance block kept, `stats()` takes #127's nulls-on-unreachable version.
+  667 tests.
+
+**Excluded with evidence:** `fix/skill-revision-and-outcomes` (#114). It merges
+textually, but it and #115 are two implementations of the *same* search path
+(truncation/limit both in the outcome re-rank and in the revision lookup).
+Concatenating them leaves **5 failing tests** — the contract is "one search
+path", not "two". #114 needs a joint implementation with #115, not a merge.
 
 ## Integration findings (found by merging, not by reading)
 
