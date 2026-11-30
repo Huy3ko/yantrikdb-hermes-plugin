@@ -4794,7 +4794,12 @@ class YantrikDBMemoryProvider(MemoryProvider):
             # dominated by the entity backfill). Older backends and the HTTP
             # client have no run_maintenance_cycle — the AttributeError falls
             # through to think() below, so the switch is version-tolerant.
-            try:
+            # Version tolerance must not swallow failures: an AttributeError
+            # raised *inside* a present implementation is a broken cycle, not an
+            # old backend. Probe the capability, then let real errors reach the
+            # handler below.
+            stats = None
+            if hasattr(self._client, "run_maintenance_cycle"):
                 stats = self._client.run_maintenance_cycle(
                     run_think=True,
                     burn_down_conflicts=False,
@@ -4806,7 +4811,9 @@ class YantrikDBMemoryProvider(MemoryProvider):
                     form_lesson_beliefs=True,
                     dry_run=False,
                 )
-            except (AttributeError, TypeError):
+            if not isinstance(stats, dict):
+                # A cycle that returns something other than a result mapping did
+                # not run; do not read counters off it and do not call it success.
                 stats = self._client.think(
                     run_pattern_mining=False,
                     run_personality=False,
