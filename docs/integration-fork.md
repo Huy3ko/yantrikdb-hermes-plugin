@@ -77,10 +77,25 @@ returned** as `unsupported_phases` plus a `diagnostics` entry with
 UNSUPPORTED … do not read it as belief formation"). A successful cycle can no
 longer suggest belief formation that did not happen. 667 tests still pass.
 
-**Open difference to explain:** the integrated recall block is ~30 % smaller on
-the same store and queries. Candidate: #122's request-scoped publication is
-stricter than the harness's queue→read timing. It must be explained before the
-comparison numbers are trusted; it is not yet attributed.
+**The recall difference is explained, and it is a fix, not a regression.**
+
+Measured on one identical store, six queries, with the ids compared instead of
+the block size:
+
+* the **found** set is identical in both arms — same rids, same scores;
+* the formatter receives **3** results officially and **1** in the integrated
+  stand (limit 5 both);
+* the two missing rows are exactly the ones with `metadata.source == "extracted"`
+  (`preference`, `possession`); the filter is
+  `if not cfg.recall_includes_candidates: drop source == "extracted"`
+  (`yantrikdb/__init__.py:2552-2559`), applied after the `min_score` gate
+  (0.40 → 3 rows: 0.459 / 0.404 / 0.402; two of them extracted → 1).
+
+So the official stand injected **two of three bullets as unconfirmed extracted
+candidates** — data the recall *tool* deliberately withholds. #123 unifies the
+two paths, which is the contract from the earlier audit ("automatic prefetch must
+not bypass the candidate filter"). Accepted and documented; the smaller block is
+the intended behaviour.
 
 ## Test state
 
