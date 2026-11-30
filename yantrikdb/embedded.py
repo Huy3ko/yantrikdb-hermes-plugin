@@ -22,6 +22,7 @@ Lifecycle / threading model (per yantrikdb-core guidance):
 from __future__ import annotations
 
 import glob
+import inspect
 import json
 import logging
 import os
@@ -944,11 +945,48 @@ class EmbeddedYantrikDBClient:
     # which is what the caller's version-tolerant fallback keys on.
 
     def run_maintenance_cycle(self, **kwargs: Any) -> dict[str, Any]:
-        """Run the engine's maintenance cycle and return its report as a dict."""
-        raw = self._db.run_maintenance_cycle(**kwargs)
-        if isinstance(raw, str):
-            return json.loads(raw)
-        return raw
+        """Run the engine's maintenance cycle and return its report as a dict.
+
+        The cycle grew parameters across releases (0.26 adds ``form_beliefs``
+        and ``form_lesson_beliefs``). A requested phase this wheel does not
+        implement is **dropped from the call and reported**, never silently
+        ignored: a successful run must not read as "beliefs were formed" when
+        the engine cannot form them. Callers see ``unsupported_phases`` and a
+        matching ``diagnostics`` entry with ``status="unsupported"``.
+        """
+        supported: set[str] | None = None
+        try:
+            params = inspect.signature(self._db.run_maintenance_cycle).parameters
+            if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                supported = set(params) - {"self"}
+        except (TypeError, ValueError):
+            supported = None
+
+        passed = dict(kwargs)
+        unsupported: list[str] = []
+        if supported is not None:
+            for key in list(passed):
+                if key not in supported:
+                    value = passed.pop(key)
+                    if value:                      # only phases actually requested
+                        unsupported.append(key)
+
+        raw = self._db.run_maintenance_cycle(**passed)
+        result: dict[str, Any] = json.loads(raw) if isinstance(raw, str) else dict(raw or {})
+        if unsupported:
+            signature = ", ".join(sorted(supported or ()))
+            result["unsupported_phases"] = list(unsupported)
+            diagnostics = result.setdefault("diagnostics", [])
+            if isinstance(diagnostics, list):
+                for phase in unsupported:
+                    diagnostics.append({
+                        "phase": phase,
+                        "status": "unsupported",
+                        "reason": f"engine does not implement {phase!r}; "
+                                  f"supported parameters: {signature}",
+                    })
+        return result
+
 
     def form_lesson_beliefs(self) -> dict[str, Any]:
         raw = self._db.form_lesson_beliefs()

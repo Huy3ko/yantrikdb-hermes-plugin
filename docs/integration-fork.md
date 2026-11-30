@@ -55,6 +55,33 @@ mapping is now a failure, not a success. Commit `07f7645`.
 This is exactly the interaction class the fork exists to find: neither branch is
 wrong alone, and neither test suite covers the other's call path.
 
+## Engine 0.25.0 validation (after the #117 fix)
+
+Harness: identical fresh stores, same sequence for both arms, engine wheel 0.25.0,
+bge-m3 via Ollama, `YANTRIKDB_ALLOW_UNVERIFIED_EMBEDDER=true` (the store copies
+carry another embedder fingerprint).
+
+| | official v0.30.0 | integration candidate |
+|---|---|---|
+| recall after 6 writes | 803 chars | 559 chars |
+| `think()` | ok, 4.2 ms | ok, 4.6 ms |
+| `run_maintenance_cycle` | absent (AttributeError) | **runs, 4.0 ms** |
+| unsupported phases | — | **`form_beliefs`, `form_lesson_beliefs` reported explicitly** |
+| write outcomes | — | started/persisted per path (6 user, 6 buffer, 3 extract) |
+| stats | 9 memories, 12 entities | identical |
+
+**#117 fix.** The cycle's kwargs are matched against the engine's actual
+signature; a requested phase the wheel does not implement is dropped **and
+returned** as `unsupported_phases` plus a `diagnostics` entry with
+`status="unsupported"`, and the provider logs a separate warning ("phase(s)
+UNSUPPORTED … do not read it as belief formation"). A successful cycle can no
+longer suggest belief formation that did not happen. 667 tests still pass.
+
+**Open difference to explain:** the integrated recall block is ~30 % smaller on
+the same store and queries. Candidate: #122's request-scoped publication is
+stricter than the harness's queue→read timing. It must be explained before the
+comparison numbers are trusted; it is not yet attributed.
+
 ## Test state
 
 * Full suite on the merged tree: **626 passed, 3 skipped, 2 xfailed**

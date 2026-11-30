@@ -1651,6 +1651,11 @@ class YantrikDBMemoryProvider(MemoryProvider):
         # "No conflicts found" and "conflicts could not be evaluated" must not
         # look the same to the agent, so this is surfaced in the prompt.
         self._maintenance_incomplete: list[dict[str, Any]] = []
+        # Phases the engine does not implement (e.g. belief formation on 0.25).
+        # Kept apart from `incomplete`: the run succeeded, it just could not do
+        # these at all — and saying so is the difference between "no beliefs
+        # formed" and "belief formation failed".
+        self._maintenance_unsupported: list[dict[str, Any]] = []
 
         self._prefetch_lock = threading.Lock()
         # Request identity for the prefetch cache. A block is served only for the
@@ -5123,18 +5128,30 @@ class YantrikDBMemoryProvider(MemoryProvider):
                     d for d in diagnostics
                     if isinstance(d, dict) and d.get("status") in ("incomplete", "failed")
                 ]
-                if self._maintenance_incomplete:
+                self._maintenance_unsupported = [
+                    d for d in diagnostics
+                    if isinstance(d, dict) and d.get("status") == "unsupported"
+                ]
+                if self._maintenance_unsupported:
                     logger.warning(
-                        "YantrikDB %s think: maintenance INCOMPLETE (%d phase(s)): %s — "
-                        "conflicts_found=%s is a lower bound, not a clean result.",
+                        "YantrikDB %s think: phase(s) UNSUPPORTED by this engine: %s — "
+                        "the pass succeeded without them; do not read it as %s.",
                         reason,
-                        len(self._maintenance_incomplete),
-                        [
-                            f"{d.get('phase')}@{(d.get('namespace') or '<store>')}"
-                            for d in self._maintenance_incomplete
-                        ],
-                        stats.get("conflicts_found"),
+                        [d.get("phase") for d in self._maintenance_unsupported],
+                        "belief formation",
                     )
+                if self._maintenance_incomplete:
+                        logger.warning(
+                            "YantrikDB %s think: maintenance INCOMPLETE (%d phase(s)): %s — "
+                            "conflicts_found=%s is a lower bound, not a clean result.",
+                            reason,
+                            len(self._maintenance_incomplete),
+                            [
+                                f"{d.get('phase')}@{(d.get('namespace') or '<store>')}"
+                                for d in self._maintenance_incomplete
+                            ],
+                            stats.get("conflicts_found"),
+                        )
             except YantrikDBTransientError as transient_error:
                 # No retry. `think()` is a POST (`/v1/think`) with no idempotency key, and a
                 # timeout/503 means "maybe committed, maybe not" — the client's own HTTP
