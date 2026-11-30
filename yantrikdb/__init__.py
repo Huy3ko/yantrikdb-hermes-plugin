@@ -192,8 +192,8 @@ _PREFETCH_JOIN_SECS = 3.0
 # Bounded wait for the sidecar's OS lock. A timeout skips the write; it never
 # falls back to an unprotected read-modify-write.
 _RECALL_FEEDBACK_LOCK_TIMEOUT = 5.0
-# Maintenance retry policy: transient engine errors are retried inside the pass,
-# with backoff, before the failure is recorded and the cadence slot released.
+# Maintenance calls are never retried inside a pass: a transient POST failure
+# may mean the engine committed the request before the response was lost.
 # Bounded wait for the maintenance lock at teardown: the pass may be stuck inside the
 # engine, which cannot be cancelled from Python. The wait keeps teardown prompt.
 _MAINTENANCE_SHUTDOWN_WAIT = 5.0
@@ -1999,6 +1999,11 @@ class YantrikDBMemoryProvider(MemoryProvider):
             self._cron_skipped = True
             return
 
+        # A provider instance may be reused after shutdown. The generation
+        # advanced there still rejects any old background worker.
+        self._shutting_down = False
+        self._maintenance_shutdown = False
+        self._cron_skipped = False
         self._session_id = session_id or ""
         hermes_home_raw = kwargs.get("hermes_home")
         hermes_home = Path(hermes_home_raw) if hermes_home_raw else None
@@ -2197,8 +2202,8 @@ class YantrikDBMemoryProvider(MemoryProvider):
         **kwargs: Any,
     ) -> None:
         """Update cached per-session state when Hermes changes session id."""
-        if self._prefetch_thread and self._prefetch_thread.is_alive():
-            self._prefetch_thread.join(timeout=_PREFETCH_JOIN_SECS)
+        # No join here: the generation bump below invalidates every running
+        # prefetch worker, so waiting would only add latency to a switch.
         if self._sync_thread and self._sync_thread.is_alive():
             self._sync_thread.join(timeout=_SYNC_JOIN_SECS)
 
@@ -3469,11 +3474,13 @@ class YantrikDBMemoryProvider(MemoryProvider):
     def _do_think(self, args: dict[str, Any]) -> str:
         if self._maintenance_shutdown:
             return tool_error("maintenance is shutting down")
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + _MAINTENANCE_SHUTDOWN_WAIT
         acquired = False
         while time.monotonic() < deadline:
             if self._maintenance_shutdown:
                 return tool_error("maintenance is stopping")
+            # 0.1 s slices: a teardown that starts during this wait must be
+            # observed promptly, and the lock is only wanted briefly.
             if self._maintenance_lock.acquire(timeout=0.1):
                 acquired = True
                 break
@@ -3590,6 +3597,16 @@ class YantrikDBMemoryProvider(MemoryProvider):
             payload["write_outcomes"] = dict(sorted(outcomes.items()))
         if any(inflight.values()):
             payload["write_inflight"] = dict(sorted(inflight.items()))
+        # Maintenance state, from the lifecycle work (#122): a failed pass used to be
+        # invisible, and a monotonic clock means nothing outside this process.
+        last_ok = self._last_maintenance_ok_at or None
+        payload["maintenance"] = {
+            "consecutive_failures": self._maintenance_failures,
+            "last_ok_at": (
+                time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(last_ok))
+                if last_ok else None
+            ),
+        }
         return json.dumps(payload)
 
     def _do_observability(self, args: dict[str, Any]) -> str:
@@ -5237,7 +5254,8 @@ class YantrikDBMemoryProvider(MemoryProvider):
                 # A teardown that began during the pass must not start NEW writes; the
                 # lock is still held, but the flag is authoritative for intent.
                 self._maintenance_failures = 0
-                self._last_maintenance_ok_at = time.monotonic()
+                # Wall-clock, because this value is surfaced outside the process.
+                self._last_maintenance_ok_at = time.time()
                 # Still inside the lock: these write, and the cycle is not done until
                 # they are. The flag is re-read between them — a teardown can land while
                 # the drain runs.
