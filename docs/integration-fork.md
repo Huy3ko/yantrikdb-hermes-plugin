@@ -1,0 +1,77 @@
+# Integration fork — state, tests, rollback (2026-11-30)
+
+**Purpose.** Run the confirmed plugin corrections together against the official
+YantrikDB engine 0.25.0, in the research environment only. Not a permanent fork:
+each merged branch is expected to be replaced by its upstream implementation.
+
+**Base.** `origin/main` = v0.30.0 (`7fcdb7e`, the release that admits engine 0.25).
+**Branch.** `integration/engine-0.25.0`, worktree
+`/srv/companion/hermes_hugo/vela/code/integration`.
+
+## Inventory (18 open PRs in `yantrikos/yantrikdb-hermes-plugin`, author Huy3ko)
+
+Integrated (merged cleanly):
+
+| Branch | PR | What it adds |
+|---|---|---|
+| `fix/recall-fallback-params` | #123 | time window applied to every namespace |
+| `fix/feedback-sidecar-atomic` | #124 | atomic recall-feedback sidecar |
+| `fix/buffer-transient-latch` | #126 | a 5xx no longer latches the conversation buffer |
+| `fix/maintenance-incomplete-surface` | #111 | incomplete maintenance is audible |
+| `feat/native-cycle-phases` | #117 | engine cognitive cycle driven where available |
+| `feat/memory-inspect-correct` | #113 | inspect/correct memory by rid |
+| `feat/skills-namespace-and-outcomes` | #115 | skill namespace + outcomes |
+| `feat/recall-scope-fields` | #110 | namespace/record_state per recall hit |
+| `feat/extraction-language-packs` | #129 | multilingual extractor — **opt-in**, default `legacy` |
+
+Excluded for now (conflict in `yantrikdb/__init__.py`, needs manual resolution):
+
+* `fix/lifecycle-request-identity` (#122) — prefetched blocks tied to a request
+* `feat/write-outcomes` (#127) — five write-outcome counters
+* `fix/skill-revision-and-outcomes` (#114) — conflicts with #115 in `embedded.py`/tests
+
+## Integration findings (found by merging, not by reading)
+
+**The cognitive-cycle fallback swallowed failures.** #117 calls
+`run_maintenance_cycle()` inside `try/except (AttributeError, TypeError)` to stay
+version-tolerant. An `AttributeError` raised *inside* a present implementation is
+indistinguishable from an absent method, so a broken cycle fell through to
+`think()` and reported success. Two contract tests failed on the merged tree and
+passed again after the probe was changed to `hasattr` + a result-type check
+(`isinstance(stats, dict)`); a call that returns something other than a result
+mapping is now a failure, not a success. Commit `07f7645`.
+
+This is exactly the interaction class the fork exists to find: neither branch is
+wrong alone, and neither test suite covers the other's call path.
+
+## Test state
+
+* Full suite on the merged tree: **626 passed, 3 skipped, 2 xfailed**
+  (`pytest tests/ -q`, gateway `YANTRIKDB_*` environment cleared).
+* Not yet run: engine-level integration against a live 0.25.0 store, and the
+  official-vs-integration comparison matrix. **Therefore no install at Helper.**
+
+## Rollback
+
+1. Helper keeps the official 0.30.0 wheel; nothing was installed.
+2. Local: `git checkout main` in the integration worktree, or delete the worktree —
+   the branch is additive and does not touch `origin/main`.
+3. If a later install happens: reinstall the release wheel
+   (`pip install --force-reinstall yantrikdb-hermes-plugin==0.30.0`) restores the
+   official package; the fork's only footprint is this branch.
+
+## Documented merge log
+
+```
+b7be350 Merge remote-tracking branch 'fork/feat/recall-scope-fields' into integration/engine-0.25.0
+45c65db Merge remote-tracking branch 'fork/feat/extraction-language-packs' into integration/engine-0.25.0
+5ac00ed Merge remote-tracking branch 'fork/feat/skills-namespace-and-outcomes' into integration/engine-0.25.0
+4168c37 Merge remote-tracking branch 'fork/feat/memory-inspect-correct' into integration/engine-0.25.0
+3fdc34c Merge remote-tracking branch 'fork/feat/native-cycle-phases' into integration/engine-0.25.0
+e0c4a40 Merge remote-tracking branch 'fork/fix/maintenance-incomplete-surface' into integration/engine-0.25.0
+d862930 Merge remote-tracking branch 'fork/fix/buffer-transient-latch' into integration/engine-0.25.0
+268cda4 Merge remote-tracking branch 'fork/fix/feedback-sidecar-atomic' into integration/engine-0.25.0
+8398dd8 Merge remote-tracking branch 'fork/fix/recall-fallback-params' into integration/engine-0.25.0
+7fcdb7e Merge pull request #119 from yantrikos/deps/admit-engine-0.25
+e5ea89b Merge pull request #116 from yantrikos/deps/admit-engine-0.24
+```
