@@ -2517,6 +2517,14 @@ class YantrikDBMemoryProvider(MemoryProvider):
             return
         if self._conversation_buffer_unavailable:
             return
+        # Capability probe, not an exception ladder: an AttributeError raised *inside*
+        # record_turn (a bug in that path) is not evidence that the method is missing.
+        if not hasattr(self._client, "record_turn"):
+            self._conversation_buffer_unavailable = True
+            logger.info(
+                "YantrikDB conversation buffer unavailable (client has no record_turn) — disabling.",
+            )
+            return
         max_turns = self._config.conversation_buffer_max_turns
         for role, content in (("user", user_content),
                               ("assistant", assistant_content)):
@@ -2526,12 +2534,27 @@ class YantrikDBMemoryProvider(MemoryProvider):
                 self._client.record_turn(
                     role, content, namespace=namespace, max_turns=max_turns,
                 )
-            except (AttributeError, YantrikDBServerError):
-                self._conversation_buffer_unavailable = True
-                logger.info(
-                    "YantrikDB conversation buffer unavailable "
-                    "(needs yantrikdb>=0.9.0 / server endpoint) — disabling.",
-                )
+            except AttributeError as e:
+                # Raised from inside a method that exists: a defect in that path, not a
+                # missing capability. Do not latch on it.
+                logger.debug("YantrikDB record_turn raised AttributeError internally: %s", e)
+                return
+            except YantrikDBClientError as e:
+                if getattr(e, "status", None) == 404:
+                    # Endpoint missing on this server: same as a missing method.
+                    self._conversation_buffer_unavailable = True
+                    logger.info(
+                        "YantrikDB conversation buffer unavailable "
+                        "(server has no conversation endpoint) — disabling.",
+                    )
+                    return
+                logger.debug("YantrikDB record_turn rejected: %s", e)
+                return
+            except (YantrikDBServerError, YantrikDBTransientError) as e:
+                # A 5xx or a transient failure is NOT a missing capability. The previous
+                # code latched the buffer off for the whole process after a single such
+                # error, so one bad minute silenced the buffer until the next restart.
+                logger.debug("YantrikDB record_turn failed, will retry next turn: %s", e)
                 return
             except YantrikDBError as e:
                 logger.debug("YantrikDB record_turn failed: %s", e)
