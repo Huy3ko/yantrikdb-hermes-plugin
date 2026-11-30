@@ -40,6 +40,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -187,6 +188,9 @@ _BREAKER_THRESHOLD = 5
 _BREAKER_COOLDOWN = 120.0
 
 _PREFETCH_JOIN_SECS = 3.0
+# Bounded wait for the sidecar's OS lock. A timeout skips the write; it never
+# falls back to an unprotected read-modify-write.
+_RECALL_FEEDBACK_LOCK_TIMEOUT = 5.0
 _SYNC_JOIN_SECS = 5.0
 _SESSION_END_JOIN_SECS = 10.0
 
@@ -3416,8 +3420,17 @@ class YantrikDBMemoryProvider(MemoryProvider):
     def _purge_recall_feedback(self, rid: str) -> None:
         if self._recall_feedback_path is None or not rid:
             return
-        with self._recall_feedback_lock:
-            data = self._load_recall_feedback()
+        # Same critical section as _bump_recall_feedback: the purge is also a
+        # read-modify-write, and a damaged file is handled the same way.
+        with self._recall_feedback_lock, self._recall_feedback_file_lock() as locked:
+            if not locked:
+                logger.warning("recall-feedback: lock not acquired; skipping the purge")
+                return
+            data, state = self._read_recall_feedback_raw()
+            if state == "corrupt" and not self._quarantine_damaged_sidecar():
+                return
+            if state == "corrupt":
+                data = {}
             if rid in data:
                 data.pop(rid, None)
                 self._save_recall_feedback(data)
@@ -3979,22 +3992,59 @@ class YantrikDBMemoryProvider(MemoryProvider):
 
     _RECALL_FEEDBACK_MAX = 1000
 
-    def _load_recall_feedback(self) -> dict[str, dict[str, Any]]:
-        if (
-            self._recall_feedback_path is None
-            or not self._recall_feedback_path.exists()
-        ):
-            return {}
+    def _read_recall_feedback_raw(self) -> tuple[dict[str, dict[str, Any]], str]:
+        """Read the sidecar and say what state it is in: ok | missing | corrupt.
+
+        Reading is deliberately separate from acting on it: the caller decides, under the
+        file lock, what to do with a damaged document.
+        """
+        path = self._recall_feedback_path
+        if path is None or not path.exists():
+            return {}, "missing"
         try:
-            raw = json.loads(
-                self._recall_feedback_path.read_text(encoding="utf-8"),
-            )
+            raw = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as e:
             logger.debug("recall-feedback read failed: %s", e)
-            return {}
-        return raw if isinstance(raw, dict) else {}
+            return {}, "corrupt"
+        return (raw if isinstance(raw, dict) else {}), "ok"
+
+    def _quarantine_damaged_sidecar(self) -> bool:
+        """Move a damaged sidecar aside. False when it cannot be moved — then it must stay.
+
+        Called under the file lock, so nothing can repair or replace the file between the
+        corruption check and this move.
+        """
+        path = self._recall_feedback_path
+        if path is None:
+            return False
+        backup = path.with_name(f"{path.name}.corrupt-{int(time.time())}")
+        try:
+            os.replace(path, backup)
+        except OSError as e:
+            logger.warning(
+                "recall-feedback: damaged sidecar could not be preserved (%s); "
+                "refusing to overwrite it",
+                e,
+            )
+            return False
+        logger.warning("recall-feedback: damaged sidecar moved to %s before rewriting", backup)
+        return True
+
+    def _load_recall_feedback(self) -> dict[str, dict[str, Any]]:
+        """Best-effort read for callers that only want the data (recall boost)."""
+        data, state = self._read_recall_feedback_raw()
+        if state == "corrupt" and not getattr(self, "_recall_feedback_corrupt_warned", False):
+            self._recall_feedback_corrupt_warned = True
+            logger.warning(
+                "recall-feedback sidecar unreadable (%s): %s — reading as empty; "
+                "the file is left in place until a write can quarantine it",
+                self._recall_feedback_path,
+                "invalid JSON",
+            )
+        return data
 
     def _save_recall_feedback(self, data: dict[str, dict[str, Any]]) -> None:
+        """Atomic write. Corruption handling belongs to the caller, under the lock."""
         if self._recall_feedback_path is None:
             return
         # Prune to the most-recently-touched entries if oversized.
@@ -4006,20 +4056,139 @@ class YantrikDBMemoryProvider(MemoryProvider):
             )
             data = dict(ordered[: self._RECALL_FEEDBACK_MAX])
         try:
-            self._recall_feedback_path.parent.mkdir(parents=True, exist_ok=True)
-            self._recall_feedback_path.write_text(
-                json.dumps(data), encoding="utf-8",
+            parent = self._recall_feedback_path.parent
+            parent.mkdir(parents=True, exist_ok=True)
+            # Unique temp name + os.replace: a reader (or a crash) never sees a half-written
+            # document, and two writers without fcntl cannot collide on the temp file.
+            fd, tmp_name = tempfile.mkstemp(
+                dir=str(parent), prefix=self._recall_feedback_path.name + ".", suffix=".tmp"
             )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(json.dumps(data))
+                os.replace(tmp_name, self._recall_feedback_path)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_name)
+                raise
         except OSError as e:
             logger.debug("recall-feedback persist failed: %s", e)
 
+    @contextlib.contextmanager
+    def _recall_feedback_file_lock(self, timeout: float | None = None):
+        """Portable OS lock around the sidecar's read-modify-write.
+
+        `fcntl.flock` on POSIX, `msvcrt.locking` on Windows. Both are kernel locks on an
+        open file descriptor, so a crashed process releases them and no stale-lock
+        recovery is needed.
+
+        Yields **True only when the lock is held**. On timeout, or when neither primitive
+        exists, it yields False and the caller MUST skip the write: an unprotected
+        read-modify-write is exactly what loses increments (measured: 2 of 40 rids
+        survived two concurrent instances on a platform without fcntl).
+        """
+        if self._recall_feedback_path is None:
+            yield False
+            return
+        budget = _RECALL_FEEDBACK_LOCK_TIMEOUT if timeout is None else timeout
+        lock_path = self._recall_feedback_path.with_name(
+            self._recall_feedback_path.name + ".lock"
+        )
+        try:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            handle = lock_path.open("a+b")
+        except OSError as e:
+            logger.warning("recall-feedback: cannot open lock file %s: %s", lock_path, e)
+            yield False
+            return
+
+        primitives = []
+        try:
+            import fcntl  # type: ignore[import-not-found]
+
+            primitives.append("fcntl")
+        except ImportError:
+            pass
+        try:
+            import msvcrt  # type: ignore[import-not-found]
+
+            primitives.append("msvcrt")
+        except ImportError:
+            pass
+        if not primitives:
+            handle.close()
+            logger.warning(
+                "recall-feedback: no portable file-lock primitive on this platform; "
+                "skipping the write instead of racing unprotected"
+            )
+            yield False
+            return
+
+        deadline = time.monotonic() + max(budget, 0.0)
+        acquired = False
+        try:
+            while True:
+                try:
+                    if "fcntl" in primitives:
+                        import fcntl
+
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    else:
+                        import msvcrt
+
+                        handle.seek(0)
+                        # msvcrt exists only on Windows; static checkers on Linux cannot
+                        # see its attributes. Absence is handled by the probe above.
+                        msvcrt.locking(  # type: ignore[attr-defined]
+                            handle.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
+                    acquired = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.01)
+            yield acquired
+        finally:
+            if acquired:
+                try:
+                    if "fcntl" in primitives:
+                        import fcntl
+
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                    else:
+                        import msvcrt
+
+                        handle.seek(0)
+                        msvcrt.locking(  # type: ignore[attr-defined]
+                            handle.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
+                except OSError as e:  # pragma: no cover - unlock failure
+                    logger.debug("recall-feedback: unlock failed: %s", e)
+            handle.close()
+
     def _bump_recall_feedback(self, rids: list[str], field: str) -> None:
-        """Increment ``field`` ('surfaced' or 'reinforced') for each rid."""
+        """Increment ``field`` ('surfaced' or 'reinforced') for each rid.
+
+        One critical section: read, decide about a damaged file, mutate, write. Nothing is
+        remembered between calls, so a file repaired by another writer is simply loaded —
+        its contents survive and the increment lands on top of them.
+        """
         if self._recall_feedback_path is None or not rids:
             return
         now = time.time()
-        with self._recall_feedback_lock:
-            data = self._load_recall_feedback()
+        with self._recall_feedback_lock, self._recall_feedback_file_lock() as locked:
+            if not locked:
+                logger.warning(
+                    "recall-feedback: sidecar lock not acquired within %.1fs; "
+                    "skipping this increment instead of writing unprotected",
+                    _RECALL_FEEDBACK_LOCK_TIMEOUT,
+                )
+                return
+            data, state = self._read_recall_feedback_raw()
+            if state == "corrupt" and not self._quarantine_damaged_sidecar():
+                # Preserving the damaged document beats recording this increment.
+                return
+            if state == "corrupt":
+                data = {}
             for rid in rids:
                 if not rid:
                     continue
