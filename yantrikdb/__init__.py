@@ -1698,6 +1698,11 @@ class YantrikDBMemoryProvider(MemoryProvider):
         # v0.7 Wave J — set once if the engine/server lacks the conversation
         # buffer API, so we stop attempting record_turn every turn.
         self._conversation_buffer_unavailable = False
+        # Write outcomes: five states per path. Counters only — no content, no extra
+        # writes, and no claim of recoverability: these die with the process.
+        self._write_outcomes: dict[str, int] = {}
+        self._write_inflight: dict[str, int] = {}
+        self._outcome_lock = threading.Lock()
 
         # v0.5.0+ Wave A — active-memory caches populated by the prefetch
         # background thread, drained by system_prompt_block().
@@ -2637,6 +2642,7 @@ class YantrikDBMemoryProvider(MemoryProvider):
         assistant_content: str,
         *,
         session_id: str = "",
+        messages: list[dict[str, Any]] | None = None,
     ) -> None:
         """Persist the user message + run v0.5 Wave B extraction.
 
@@ -2653,13 +2659,34 @@ class YantrikDBMemoryProvider(MemoryProvider):
         eligible for extraction too — but ONLY then. We never extract
         from raw LLM output without explicit user assent.
         """
-        if self._cron_skipped or self._client is None or self._config is None:
+        if self._cron_skipped:
+            self._note_write("sync", "discarded", "cron-context")
+            return
+        if self._client is None or self._config is None:
+            self._note_write("sync", "discarded", "no-client")
             return
         if self._breaker_open():
+            self._note_write("sync", "discarded", "breaker-open")
             return
         text = (user_content or "").strip()
         if not text:
+            self._note_write("sync", "discarded", "empty")
             return
+
+        # Durable per-message identity, when the host passes the transcript slice. Hermes
+        # mints these (uuid4, payload-independent) and forwards them to providers that
+        # declare the parameter.
+        uid_by_role: dict[str, str] = {}
+        for msg in messages or []:
+            if not isinstance(msg, dict):
+                continue
+            role = msg.get("role")
+            if role not in ("user", "assistant"):
+                continue
+            uid = msg.get("message_uid")
+            # The LAST message of a role is the current event. If it has no uid, the role
+            # has none — an older message's uid must never be adopted for this write.
+            uid_by_role[role] = uid if isinstance(uid, str) and uid else ""
 
         cfg = self._config
         client = self._client
@@ -2689,21 +2716,30 @@ class YantrikDBMemoryProvider(MemoryProvider):
             # began tearing down.
             # 1. Existing whole-message store of the user turn.
             if cfg.sync_user_messages and _live():
+                self._note_write("sync.user", "started")
                 try:
-                    client.remember(
+                    resp = client.remember(
                         text,
                         namespace=namespace,
                         importance=_estimate_importance(text),
                         metadata={
                             "session_id": snapshot_sid,
                             "role": "user",
+                            **({"message_uid": uid_by_role["user"]} if uid_by_role.get("user") else {}),
                             **self._write_scope_metadata(),
                         },
                     )
                     self._record_success()
+                    self._note_write_result("sync.user", resp)
                 except YantrikDBClientError as e:
+                    self._note_write("sync.user", "failed", f"http{getattr(e, 'status', '4xx')}")
                     logger.debug("YantrikDB sync_turn rejected: %s", e)
+                except YantrikDBTransientError as e:
+                    self._note_write("sync.user", "unknown", "transient")
+                    self._record_failure()
+                    logger.debug("YantrikDB sync_turn outcome unknown: %s", e)
                 except YantrikDBError as e:
+                    self._note_write("sync.user", "unknown", "server")
                     self._record_failure()
                     logger.debug("YantrikDB sync_turn failed: %s", e)
 
@@ -2777,23 +2813,30 @@ class YantrikDBMemoryProvider(MemoryProvider):
             if not content:
                 continue
             try:
+                self._note_write("sync.buffer", "started")
                 self._client.record_turn(
                     role, content, namespace=namespace, max_turns=max_turns,
                 )
+                self._note_write("sync.buffer", "persisted")
             except AttributeError as e:
                 # Raised from inside a method that exists: a defect in that path, not a
-                # missing capability. Do not latch on it.
+                # missing capability.
+                self._note_write("sync.buffer", "failed", "attribute-error")
                 logger.debug("YantrikDB record_turn raised AttributeError internally: %s", e)
                 return
             except YantrikDBClientError as e:
                 if getattr(e, "status", None) == 404:
                     # Endpoint missing on this server: same as a missing method.
+                    self._note_write("sync.buffer", "discarded", "no-endpoint")
                     self._conversation_buffer_unavailable = True
                     logger.info(
                         "YantrikDB conversation buffer unavailable "
                         "(server has no conversation endpoint) — disabling.",
                     )
                     return
+                self._note_write("sync.buffer", "failed", f"http{getattr(e, 'status', '4xx')}")
+                logger.debug("YantrikDB record_turn rejected: %s", e)
+                return
                 logger.debug("YantrikDB record_turn rejected: %s", e)
                 return
             except (YantrikDBServerError, YantrikDBTransientError) as e:
@@ -2803,6 +2846,7 @@ class YantrikDBMemoryProvider(MemoryProvider):
                 logger.debug("YantrikDB record_turn failed, will retry next turn: %s", e)
                 return
             except YantrikDBError as e:
+                self._note_write("sync.buffer", "unknown", "error")
                 logger.debug("YantrikDB record_turn failed: %s", e)
                 return
 
@@ -2904,18 +2948,22 @@ class YantrikDBMemoryProvider(MemoryProvider):
                     meta.update(c.as_metadata())
                 meta.update(c.metadata)
                 meta.update(self._write_scope_metadata())
+                self._note_write("sync.extract", "started")
                 resp = self._client.remember(
                     c.text,
                     namespace=namespace,
                     importance=cfg.extraction_certainty,
                     metadata=meta,
                 )
+                self._note_write("sync.extract", "persisted")
             except YantrikDBClientError as e:
+                self._note_write("sync.extract", "failed", f"http{getattr(e, 'status', '4xx')}")
                 logger.debug(
                     "YantrikDB extraction candidate rejected (%s): %s",
                     c.pattern, e,
                 )
             except YantrikDBError as e:
+                self._note_write("sync.extract", "unknown", "server")
                 self._record_failure()
                 logger.debug(
                     "YantrikDB extraction candidate write failed (%s): %s",
@@ -3470,25 +3518,45 @@ class YantrikDBMemoryProvider(MemoryProvider):
         self._record_success()
         return json.dumps({"edge_id": resp.get("edge_id"), "stored": True})
 
+    #: Engine counters that ``stats`` reports. When the store cannot be reached
+    #: they are ``None`` — an unreachable database is not an empty one.
+    _STATS_FIELDS = (
+        "active_memories",
+        "consolidated_memories",
+        "tombstoned_memories",
+        "edges",
+        "entities",
+        "operations",
+        "open_conflicts",
+        "pending_triggers",
+    )
+
     def _do_stats(self) -> str:
-        resp = self._require_client().stats(namespace=self._namespace)
-        self._record_success()
-        payload = {
-            "active_memories": resp.get("active_memories", 0),
-            "consolidated_memories": resp.get("consolidated_memories", 0),
-            "tombstoned_memories": resp.get("tombstoned_memories", 0),
-            "edges": resp.get("edges", 0),
-            "entities": resp.get("entities", 0),
-            "operations": resp.get("operations", 0),
-            "open_conflicts": resp.get("open_conflicts", 0),
-            "pending_triggers": resp.get("pending_triggers", 0),
-        }
-        # Extraction decisions are otherwise invisible: a candidate that was
-        # never written leaves no trace in the store. Counted per reason so
-        # "the extractor does nothing" and "every candidate was a duplicate
-        # or a guess" are different readings.
-        if self._extraction_skips:
-            payload["extraction_skips"] = dict(sorted(self._extraction_skips.items()))
+        try:
+            resp = self._require_client().stats(namespace=self._namespace)
+            self._record_success()
+            engine_state = "ok"
+        except Exception as e:  # noqa: BLE001 - the counters must stay readable offline
+            resp = None
+            engine_state = f"unavailable:{type(e).__name__}"
+        if resp is None:
+            # A failed read must not be dressed up as a zero. ``None`` says
+            # "unknown"; ``0`` says "there is nothing in the store", and those
+            # two statements lead to different decisions (e.g. "my memory is
+            # empty" vs "my memory is down").
+            payload: dict[str, Any] = {name: None for name in self._STATS_FIELDS}
+        else:
+            payload = {name: resp.get(name, 0) for name in self._STATS_FIELDS}
+        with self._outcome_lock:
+            outcomes = dict(self._write_outcomes)
+            inflight = dict(self._write_inflight)
+        payload["engine"] = engine_state
+        if outcomes:
+            # Observability only: these counters live in this process and say nothing about
+            # writes that were lost when it died.
+            payload["write_outcomes"] = dict(sorted(outcomes.items()))
+        if any(inflight.values()):
+            payload["write_inflight"] = dict(sorted(inflight.items()))
         return json.dumps(payload)
 
     def _do_observability(self, args: dict[str, Any]) -> str:
@@ -5483,13 +5551,16 @@ class YantrikDBMemoryProvider(MemoryProvider):
         Fail-soft and breaker-aware, like the other write hooks.
         """
         if self._cron_skipped:
+            self._note_write("delegation", "discarded", "cron-context")
             return
         if not self._config or not self._config.capture_delegations:
+            self._note_write("delegation", "discarded", "disabled")
             return
 
         task = (task or "").strip()
         result = (result or "").strip()
         if not task or not result:
+            self._note_write("delegation", "discarded", "empty")
             return
 
         if self._client is None:
@@ -5498,6 +5569,7 @@ class YantrikDBMemoryProvider(MemoryProvider):
             self._warn_write_dropped()
             return
         if self._breaker_open():
+            self._note_write("delegation", "discarded", "breaker-open")
             return
 
         cap = self._config.delegation_max_len
@@ -5508,16 +5580,19 @@ class YantrikDBMemoryProvider(MemoryProvider):
         client = self._client
         namespace = self._namespace
         session_id = self._session_id
+        child_uid = kwargs.get("child_message_uid")
         metadata = {
             "source": "hermes_delegation",
             "session_id": session_id,
             "child_session_id": child_session_id,
+            **({"child_message_uid": child_uid} if isinstance(child_uid, str) and child_uid else {}),
             **self._write_scope_metadata(),
         }
 
         def _run() -> None:
+            self._note_write("delegation", "started")
             try:
-                client.remember(
+                resp = client.remember(
                     text,
                     namespace=namespace,
                     importance=0.65,
@@ -5526,7 +5601,16 @@ class YantrikDBMemoryProvider(MemoryProvider):
                     metadata=metadata,
                 )
                 self._record_success()
+                self._note_write_result("delegation", resp)
+            except YantrikDBClientError as e:
+                self._note_write("delegation", "failed", f"http{getattr(e, 'status', '4xx')}")
+                logger.debug("YantrikDB on_delegation rejected: %s", e)
+            except (YantrikDBServerError, YantrikDBTransientError) as e:
+                self._note_write("delegation", "unknown", "server")
+                self._record_failure()
+                logger.debug("YantrikDB on_delegation outcome unknown: %s", e)
             except YantrikDBError as e:
+                self._note_write("delegation", "unknown", "error")
                 self._record_failure()
                 logger.debug("YantrikDB on_delegation failed: %s", e)
 
@@ -5604,6 +5688,43 @@ class YantrikDBMemoryProvider(MemoryProvider):
             )
 
     # -- Circuit breaker --------------------------------------------------
+
+    def _note_write_result(self, path: str, resp: Any) -> None:
+        """Classify a successful write by its flags, not just as "persisted".
+
+        Three outcomes are distinguishable behind a 200:
+
+        * plain success → ``persisted`` (a row was created);
+        * ``idempotent`` without a conflict → ``persisted|keyed-reuse-unknown``:
+          the key was accepted, but the return value does not say whether the
+          row is new;
+        * ``idempotency_conflict`` → ``failed|conflict``: the engine returns the
+          *existing* rid and refuses the requested content. The write the caller
+          asked for did not happen; reporting it as persisted would make a
+          conflict indistinguishable from a store that accepted the new text.
+        """
+        if isinstance(resp, dict):
+            if resp.get("idempotency_conflict"):
+                self._note_write(path, "failed", "conflict")
+                return
+            if resp.get("idempotent"):
+                self._note_write(path, "persisted", "keyed-reuse-unknown")
+                return
+        self._note_write(path, "persisted")
+
+    def _note_write(self, path: str, state: str, reason: str = "") -> None:
+        """Count one write outcome: started | persisted | discarded | failed | unknown.
+
+        ``started`` is the only non-terminal state, and it also maintains the in-flight
+        gauge, so "started 40, persisted 39" and "1 outstanding" are both readable.
+        """
+        key = f"{path}|{state}" + (f"|{reason}" if reason else "")
+        with self._outcome_lock:
+            self._write_outcomes[key] = self._write_outcomes.get(key, 0) + 1
+            if state == "started":
+                self._write_inflight[path] = self._write_inflight.get(path, 0) + 1
+            elif self._write_inflight.get(path):
+                self._write_inflight[path] -= 1
 
     def _breaker_open(self) -> bool:
         with self._breaker_lock:
