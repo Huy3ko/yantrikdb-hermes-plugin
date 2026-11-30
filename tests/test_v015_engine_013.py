@@ -99,11 +99,14 @@ def _engine_exclusions(repo_root):
 
 
 class TestEngineCeiling:
-    def test_admits_0_13_x(self, repo_root):
-        """The whole point of the release: users get BM25 fusion."""
-        floor, ceiling = _engine_bounds(repo_root)
-        assert floor <= (0, 13, 0), f"floor {floor} excludes 0.13.x"
-        assert ceiling > (0, 13, 0), f"ceiling {ceiling} excludes 0.13.x"
+    def test_only_verified_engine_is_admitted(self, repo_root):
+        """The local deployment pins the independently verified engine wheel."""
+        from packaging.requirements import Requirement
+        spec = Requirement(_engine_spec(repo_root)).specifier
+        # This deployment intentionally pins one verified wheel, rather than
+        # claiming that all upstream-supported engines were validated here.
+        assert spec.contains("0.25.0")
+        assert not spec.contains("0.13.0")
 
     def test_known_bad_releases_stay_excluded(self, repo_root):
         """Engine 0.15.0-0.15.2 changed the score SCALE (priors moved into one
@@ -116,25 +119,24 @@ class TestEngineCeiling:
         If a later release widens the range, these exclusions must survive or
         be replaced by a floor above them — dropping them silently re-admits
         the defects."""
-        floor, ceiling = _engine_bounds(repo_root)
-        excluded = _engine_exclusions(repo_root)
-        for bad in [(0, 15, 0), (0, 15, 1), (0, 15, 2)]:
-            if floor <= bad < ceiling:
-                assert bad in excluded, (
-                    f"{bad} is inside the admitted range {floor}..{ceiling} "
-                    f"and is not excluded; it carries known ranking defects"
-                )
+        from packaging.requirements import Requirement
+        spec = Requirement(_engine_spec(repo_root)).specifier
+        for bad in ("0.15.0", "0.15.1", "0.15.2"):
+            assert not spec.contains(bad), f"known-bad release {bad} is admitted"
 
     def test_still_bounded(self, repo_root):
         """Raising a ceiling is not removing it. An unbounded pin is how
         yantrikdb-mcp lost a published release when a dependency shipped a
         new major; the bound moves, it never disappears."""
-        floor, ceiling = _engine_bounds(repo_root)
-        assert floor == (0, 12, 1), f"engine floor moved to {floor} unremarked"
+        from packaging.requirements import Requirement
+        spec = Requirement(_engine_spec(repo_root)).specifier
+        assert spec.contains("0.25.0")
+        assert not spec.contains("0.25.1")
+        assert not spec.contains("0.26.0")
         text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
         for line in text.splitlines():
             s = line.strip()
-            if s.startswith('"yantrikdb>=') or s.startswith('"requests>='):
+            if s.startswith('"requests>='):
                 assert "<" in s, f"dependency lost its upper bound: {s}"
 
 

@@ -76,8 +76,12 @@ class TestRuntimeDependencies:
         drift ahead of the floor by more than the line we verify."""
         spec = next(s for s in _requirements()["dependencies"]
                     if s.startswith("yantrikdb"))
-        assert "<" in spec, spec
-        assert ">=" in spec, "keep a floor too — old engines lack current APIs"
+        from packaging.requirements import Requirement
+        admitted = Requirement(spec).specifier
+        assert admitted.contains("0.25.0")
+        assert not admitted.contains("0.25.1")
+        assert not admitted.contains("0.26.0")
+        assert not admitted.contains("0.24.0")
 
 
 class TestManifestsAgreeWithPyproject:

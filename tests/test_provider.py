@@ -269,6 +269,8 @@ EXPECTED_TOOL_NAMES = {
     "yantrikdb_skill_search",
     "yantrikdb_skill_define",
     "yantrikdb_skill_outcome",
+    "yantrikdb_skill_outcomes",
+    "yantrikdb_skill_reify",
     "yantrikdb_extraction_stats",
     "yantrikdb_observability",
     "yantrikdb_hygiene",
@@ -316,7 +318,8 @@ class TestToolSchemas:
         # Skills and packs follow their own flags, not the profile.
         assert names == EXPECTED_TOOL_NAMES - {
             "yantrikdb_skill_search", "yantrikdb_skill_define",
-            "yantrikdb_skill_outcome", "yantrikdb_packs", "yantrikdb_fleet",
+            "yantrikdb_skill_outcome", "yantrikdb_skill_outcomes", "yantrikdb_skill_reify",
+            "yantrikdb_packs", "yantrikdb_fleet",
         }
         # Set equality above is the real guard: it forbids both a missing and
         # an unexpected tool. A hardcoded count on top of it only adds a
@@ -1747,13 +1750,20 @@ class TestGetMemory:
 
 
 class TestSkillOutcome:
+    def test_reify_is_paused_without_touching_backend(self, provider, mock_client):
+        mock_client.skill_reify_revisions.return_value = {"ok": True}
+        out = json.loads(provider.handle_tool_call("yantrikdb_skill_reify", {"skill_id": "x.y"}))
+        assert "paused" in out.get("error", "").lower()
+        mock_client.skill_reify_revisions.assert_not_called()
+
     def test_dispatches(self, provider, mock_client):
         out = provider.handle_tool_call(
             "yantrikdb_skill_outcome",
             {"skill_id": "git.commit_clean", "succeeded": True, "note": "worked"},
         )
         mock_client.skill_outcome.assert_called_once_with(
-            "git.commit_clean", True, note="worked",
+            "git.commit_clean", True, note="worked", phase="execution", task=None,
+            evidence_ref=None, skill_version_rid=None, corrects_rid=None, observed_at=None,
         )
         parsed = json.loads(out)
         assert parsed["recorded"] is True
