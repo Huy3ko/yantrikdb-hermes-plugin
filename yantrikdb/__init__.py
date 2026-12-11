@@ -306,6 +306,22 @@ RECALL_SCHEMA = {
                 "type": "string",
                 "description": "Optional domain filter (e.g. 'work').",
             },
+            "namespace": {
+                "type": "string",
+                "description": (
+                    "Nur freigegebene Herkunfts-Namespaces (z. B. 'mn:historic'), "
+                    "um migriertes historisches Wissen gezielt zu lesen. Andere "
+                    "Namespaces werden abgewiesen."
+                ),
+            },
+            "include_suppressed": {
+                "type": "boolean",
+                "description": (
+                    "Auch unterdrueckte Klassen zeigen (Rohprotokolle, inaktive "
+                    "Instruktionen, abgelaufene Fakten, abgeleitete Synthesen). "
+                    "Quarantaene bleibt immer gesperrt. Default false."
+                ),
+            },
             "since": {
                 "type": "string",
                 "description": (
@@ -1973,6 +1989,19 @@ class YantrikDBMemoryProvider(MemoryProvider):
                 "env_var": "YANTRIKDB_INCLUDE_LEGACY_ACTOR_NAMESPACE_RECALL",
             },
             {
+                "key": "include_pre_workspace_recall",
+                "description": (
+                    "When owner_scoping is enabled, also recall the base namespace as it "
+                    "existed BEFORE the :workspace:identity segment was introduced, plus "
+                    "the pre-workspace per-owner shard. An upgrade that moved the base "
+                    "namespace leaves older records under the previous base, where no "
+                    "current fallback reaches them. Off by default: it widens the read "
+                    "scope, so enabling it is a decision, not an inherited default."
+                ),
+                "default": "false",
+                "env_var": "YANTRIKDB_INCLUDE_PRE_WORKSPACE_RECALL",
+            },
+            {
                 "key": "identity_map_path",
                 "description": (
                     "Optional JSON file mapping platform actors to canonical owners. "
@@ -2312,6 +2341,9 @@ class YantrikDBMemoryProvider(MemoryProvider):
                 namespaces.append(namespace)
         if self._should_recall_base_namespace() and self._base_namespace not in namespaces:
             namespaces.append(self._base_namespace)
+        for namespace in self._pre_workspace_namespaces():
+            if namespace not in namespaces:
+                namespaces.append(namespace)
         # v0.5 Wave E: union the cross-agent shared brain when opted in.
         # Sibling agents' writes appear in this agent's recall results,
         # tagged source=agent:<name> for traceability.
@@ -2325,7 +2357,38 @@ class YantrikDBMemoryProvider(MemoryProvider):
         for namespace in self._pack_namespaces():
             if namespace != self._namespace and namespace not in namespaces:
                 namespaces.append(namespace)
+        # Migrierte Herkunfts-Namespaces (mn:*): nur wenn ausdruecklich
+        # konfiguriert, und immer als eigene, namespace-gebundene Abfrage.
+        if self._config is not None:
+            for namespace in getattr(self._config, "extra_recall_namespaces", ()) or ():
+                if namespace and namespace != self._namespace and namespace not in namespaces:
+                    namespaces.append(namespace)
         return namespaces
+
+    def _pre_workspace_namespaces(self) -> list[str]:
+        """Namespaces that were the base before :workspace:identity existed.
+
+        The provider derives ``{base}:{workspace}:{identity}``. Stores written
+        before that change hold their records under the plain base and under
+        the old ``{base}:owner:{owner}`` shard. Neither is reachable through
+        ``_base_namespace`` (which carries the derived segment) or through
+        ``_legacy_actor_namespaces()`` (which appends ``:owner:`` to the
+        *derived* base, not to the plain one).
+
+        Gated behind an explicit opt-in: this widens the read scope beyond the
+        current base, so it must be a decision rather than an inherited
+        default. It does not touch writes and does not merge foreign owner
+        shards — only the plain base and the owner's own pre-workspace shard.
+        """
+        if not (self._config and self._config.include_pre_workspace_recall):
+            return []
+        base = (self._config.namespace or "").strip()
+        if not base:
+            return []
+        out: list[str] = [base]
+        for actor in self._scope_metadata.get("owner_actors") or []:
+            out.append(f"{base}:owner:{_safe_namespace_part(str(actor))}")
+        return [n for n in out if n and n != self._namespace]
 
     def _pack_namespaces(self) -> list[str]:
         if not (self._config and self._config.packs_enabled):
@@ -2349,6 +2412,7 @@ class YantrikDBMemoryProvider(MemoryProvider):
         domain: str | None = None,
         include_superseded: bool = False,
         as_of: float | None = None,
+        include_suppressed: bool = False,
     ) -> list[dict[str, Any]]:
         client = self._require_client()
         extra: dict[str, Any] = {}
@@ -2356,6 +2420,18 @@ class YantrikDBMemoryProvider(MemoryProvider):
             extra["include_superseded"] = True
         if as_of is not None:
             extra["as_of"] = as_of
+        # Query-Vektor EINMAL berechnen: jede Namespace-Abfrage wuerde sonst
+        # erneut embedden (0,3-3,2 s je Aufruf).
+        vec: list[float] | None = None
+        if as_of is None and callable(getattr(client, "embed", None)):
+            try:
+                cand = client.embed(query)
+                if isinstance(cand, (list, tuple)) and cand and isinstance(cand[0], (int, float)):
+                    vec = list(cand)
+            except Exception:  # noqa: BLE001
+                vec = None
+        if vec:
+            extra["query_embedding"] = vec
         scoped = client.recall(
             query,
             namespace=self._namespace,
@@ -2379,8 +2455,15 @@ class YantrikDBMemoryProvider(MemoryProvider):
                 ).get("results", []) or [],
             )
         if not fallback_sets:
-            return scoped[:top_k]
-        return _dedupe_and_rank_results([scoped, *fallback_sets], limit=top_k)
+            merged = scoped
+        else:
+            merged = _dedupe_and_rank_results([scoped, *fallback_sets], limit=top_k)
+        # Aktivierungsregel an der EINEN Stelle, durch die alle Recall-Pfade
+        # laufen (Tool, Prefetch, on_pre_compress). Filter und Rang passieren
+        # vor jedem top_k-Schnitt des Aufrufers.
+        from .activation import annotate as _annotate, is_visible as _visible, rerank as _rerank
+        visible = [r for r in merged if _visible(r, include_suppressed=include_suppressed)]
+        return [_annotate(r) for r in _rerank(visible)]
 
     # -- Prompt / prefetch -----------------------------------------------
 
@@ -2590,9 +2673,7 @@ class YantrikDBMemoryProvider(MemoryProvider):
                 # extracted candidates outscore canonical memories, which is
                 # exactly the disagreement between the two surfaces this PR
                 # removes. The formatter still caps the rendered block at 5.
-                fetch_k = 5
-                if cfg is not None and not cfg.recall_includes_candidates:
-                    fetch_k = 10
+                fetch_k = 40
                 results = self._recall_with_base_fallback(query, top_k=fetch_k)
                 if cfg is not None:
                     results = [
@@ -2728,6 +2809,12 @@ class YantrikDBMemoryProvider(MemoryProvider):
             self._note_write("sync", "discarded", "empty")
             return
 
+        # Reine Prozess-/Systembenachrichtigungen sind keine User-Aussage.
+        # Klassifiziert wird vor jeder anderen Entscheidung; die Nachricht
+        # bleibt erhalten, aber als Betriebsereignis.
+        from .runtime_noise import classify_runtime
+        runtime = classify_runtime(text)
+
         # Durable per-message identity, when the host passes the transcript slice. Hermes
         # mints these (uuid4, payload-independent) and forwards them to providers that
         # declare the parameter.
@@ -2769,6 +2856,40 @@ class YantrikDBMemoryProvider(MemoryProvider):
             # A transaction already inside the engine cannot be cancelled — it completes,
             # but nothing further is started after the session moved or the provider
             # began tearing down.
+            # 0. Prozess-/Systembenachrichtigung: als Betriebsereignis ablegen,
+            #    nicht als User-Satz. Keine Extraktion, kein Gespraechspuffer —
+            #    beides wuerde aus einem Systemhinweis "Wissen" erzeugen.
+            if runtime["runtime"] and _live():
+                with self._write_span("sync.runtime") as note:
+                    try:
+                        client.remember(
+                            text,
+                            namespace=namespace,
+                            importance=0.05,
+                            domain="runtime",
+                            metadata={
+                                "runtime_event": True,
+                                "runtime_marker": runtime["marker"],
+                                "session_id": snapshot_sid,
+                                "role": "system_notification",
+                                **(({"message_uid": uid_by_role["user"]} if uid_by_role.get("user") else {})),
+                                **self._write_scope_metadata(),
+                            },
+                        )
+                        self._record_success()
+                        note("persisted", runtime["marker"])
+                    except YantrikDBAuthError as e:
+                        note("failed", _http_reason(e))
+                        logger.debug("YantrikDB sync_turn runtime unauthorized: %s", e)
+                    except YantrikDBClientError as e:
+                        note("failed", _http_reason(e))
+                        logger.debug("YantrikDB sync_turn runtime rejected: %s", e)
+                    except YantrikDBError as e:
+                        note("unknown", "server")
+                        self._record_failure()
+                        logger.debug("YantrikDB sync_turn runtime failed: %s", e)
+                return
+
             # 1. Existing whole-message store of the user turn.
             if cfg.sync_user_messages and _live():
                 with self._write_span("sync.user") as note:
@@ -3308,8 +3429,24 @@ class YantrikDBMemoryProvider(MemoryProvider):
         include_candidates = args.get("include_candidates")
         if include_candidates is None and self._config is not None:
             include_candidates = self._config.recall_includes_candidates
-        # Pull more than top_k since we may filter some out.
-        engine_top_k = top_k * 2 if not include_candidates else top_k
+        # Betriebsereignisse (domain="runtime") sind Historie, kein Wissen.
+        # Standardmaessig draussen; der Aufrufer kann sie ausdruecklich
+        # mitnehmen (include_runtime=true), etwa fuer eine Betriebsdiagnose.
+        include_runtime = args.get("include_runtime")
+        if include_runtime is None and self._config is not None:
+            include_runtime = getattr(self._config, "recall_includes_runtime", False)
+        # Aktivierungsklasse: Quarantaene, abgelaufene Fakten, inaktive
+        # Instruktionen, Rohprotokolle und Prozessrauschen sind Historie,
+        # kein abrufbares Wissen. Nur mit Opt-in.
+        include_suppressed = bool(args.get("include_suppressed"))
+        # Pull more than top_k since we may filter several kinds out.
+        engine_top_k = top_k
+        if not include_candidates:
+            engine_top_k *= 2
+        if not include_runtime:
+            engine_top_k = min(engine_top_k * 2, 100)
+        if not include_suppressed:
+            engine_top_k = min(engine_top_k * 2, 200)
         raw_as_of = args.get("as_of")
         if raw_as_of is not None and str(raw_as_of).strip():
             parsed_as_of = _parse_as_of(raw_as_of)
@@ -3322,18 +3459,49 @@ class YantrikDBMemoryProvider(MemoryProvider):
                 )
         else:
             parsed_as_of = None
+        # Herkunfts-Namespace nur auf ausdrueckliche Anfrage und nur, wenn er
+        # in der Allowlist steht. Ein frei waehlbarer Namespace waere eine
+        # Zugriffsoeffnung; ein automatischer waere ein Latenzproblem.
+        wanted_ns = (args.get("namespace") or "").strip()
+        heritage = tuple(getattr(self._config, "heritage_namespaces", ()) or ()) if self._config else ()
+        if wanted_ns:
+            if wanted_ns not in heritage:
+                return tool_error(
+                    f"namespace {wanted_ns!r} ist nicht freigegeben "
+                    f"(erlaubt: {', '.join(heritage) or 'keiner'})",
+                    tool="yantrikdb_recall")
+            raw = self._require_client().recall(
+                query, namespace=wanted_ns, top_k=min(engine_top_k, 200),
+            ).get("results", []) or []
+            from .activation import select as _select
+            results = _select(
+                [r for r in raw
+                 if (r.get("metadata") or {}).get("source") != "extracted" or include_candidates],
+                limit=top_k, include_suppressed=include_suppressed)
+            return json.dumps({"count": len(results), "results": [
+                {"rid": r.get("rid"), "text": r.get("text"), "score": r.get("score"),
+                 "domain": r.get("domain"), "namespace": r.get("namespace"),
+                 "activation_class": ((r.get("metadata") or {}).get("_import") or {}).get("activation_class"),
+                 "historical": (((r.get("metadata") or {}).get("_import") or {}).get("activation_class")
+                                in {"historical_reference", "historical_instruction", "review_pending"}),
+                 "created_at": r.get("created_at")} for r in results]})
+
         results = self._recall_with_base_fallback(
             query,
-            top_k=min(engine_top_k, 50),
+            top_k=min(engine_top_k, 200),
             domain=args.get("domain"),
             include_superseded=bool(args.get("include_superseded")),
             as_of=parsed_as_of,
+            include_suppressed=include_suppressed,
         )
         if not include_candidates:
             results = [
                 r for r in results
                 if (r.get("metadata") or {}).get("source") != "extracted"
             ]
+        if not include_runtime:
+            results = [r for r in results if (r.get("domain") or "") != "runtime"]
+
         # v0.5 Wave D2 — time-aware since/until filter applied client-side.
         # Engine-side filter would be more efficient; this is the no-deps
         # MVP using the created_at field already returned per result.
@@ -3446,6 +3614,13 @@ class YantrikDBMemoryProvider(MemoryProvider):
                 "superseded_by": r.get("superseded_by"),
                 # Explainable recall — server returns a list of reasons per result.
                 "why_retrieved": why,
+                # Aktivierungsklasse sichtbar machen: historisches Wissen
+                # erscheint, ist aber als solches markiert.
+                "activation_class": ((r.get("metadata") or {}).get("_import") or {}).get("activation_class"),
+                "instruction_status": r.get("instruction_status"),
+                "current_instruction": r.get("current_instruction"),
+                "historical": (((r.get("metadata") or {}).get("_import") or {}).get("activation_class")
+                               in {"historical_reference", "historical_instruction", "review_pending"}),
             })
         return json.dumps({"count": len(compact), "results": compact})
 
@@ -5566,9 +5741,11 @@ class YantrikDBMemoryProvider(MemoryProvider):
             return ""
         try:
             resp = self._client.recall(
-                tail[:2000], namespace=self._namespace, top_k=8,
+                tail[:2000], namespace=self._namespace, top_k=40,
             )
-            block = _format_recall_block(resp.get("results", []), limit=8)
+            from .activation import select as _select
+            block = _format_recall_block(
+                _select(resp.get("results", []), limit=8), limit=8)
             if not block:
                 return ""
             return f"## YantrikDB memories to preserve\n{block}"

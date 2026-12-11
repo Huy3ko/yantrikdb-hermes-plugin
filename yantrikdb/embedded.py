@@ -609,6 +609,7 @@ class EmbeddedYantrikDBClient:
         # Attach embedder (paths 1/2/3 share set_embedder; path 4 uses
         # set_embedder_named; path 5 already attached inside with_default).
         if instance is not None:
+            self._embedder_instance = instance
             try:
                 self._db.set_embedder(instance)
                 logger.info(
@@ -804,6 +805,16 @@ class EmbeddedYantrikDBClient:
                 ) from e
             raise _map_engine_error("remember", e) from e
 
+    def embed(self, text: str) -> list[float] | None:
+        """Query-Vektor einmal berechnen (fuer mehrere Namespace-Aufrufe)."""
+        emb = getattr(self, "_embedder_instance", None)
+        if emb is None or not callable(getattr(emb, "encode", None)):
+            return None
+        try:
+            return list(emb.encode(text))
+        except Exception:  # noqa: BLE001
+            return None
+
     def recall(
         self,
         query: str,
@@ -814,6 +825,7 @@ class EmbeddedYantrikDBClient:
         domain: str | None = None,
         include_superseded: bool = False,
         as_of: float | None = None,
+        query_embedding: list[float] | None = None,
     ) -> dict[str, Any]:
         try:
             if as_of is not None:
@@ -828,7 +840,8 @@ class EmbeddedYantrikDBClient:
                     results = [r for r in results if r.get("domain") == domain]
             else:
                 results = self._db.recall(
-                    query=query,
+                    query=None if query_embedding else query,
+                    query_embedding=query_embedding,
                     top_k=int(top_k or self.config.top_k),
                     namespace=namespace or self.config.namespace,
                     domain=domain,

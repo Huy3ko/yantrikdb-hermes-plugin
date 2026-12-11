@@ -317,6 +317,10 @@ class YantrikDBConfig:
     # unchanged. Closes #22.
     auto_acknowledge_triggers: bool = False
     sync_user_messages: bool = True
+    # Reine Prozess-/Systembenachrichtigungen (Hintergrundjobs, Watchdogs)
+    # werden als domain="runtime" gespeichert. Der Standard-Recall blendet
+    # diese Betriebsereignisse aus; dieser Schalter holt sie zurueck.
+    recall_includes_runtime: bool = False
     # Hermes-specific owner scoping. When enabled, the provider appends a
     # stable owner shard to the effective namespace, so one Hermes gateway can
     # isolate memories for multiple users without requiring YantrikDB core
@@ -330,6 +334,12 @@ class YantrikDBConfig:
     # one owner, recall old per-actor owner namespaces too. This preserves
     # memories written before aliases were introduced.
     include_legacy_actor_namespace_recall: bool = True
+    # When owner_scoping is on, also recall the base namespace as it existed
+    # BEFORE the :workspace:identity segment was introduced, plus the
+    # pre-workspace per-owner shard. An upgrade that moved the base namespace
+    # left those records under the older base; without this they are invisible.
+    # Off by default: it widens the read scope, so it must be a decision.
+    include_pre_workspace_recall: bool = False
     identity_map_path: str = ""
     identity_map_json: str = ""
     # v0.3.0+ skills surface — opt-in. Disabled by default so adding the
@@ -423,6 +433,14 @@ class YantrikDBConfig:
     #
     # Single-agent users see ZERO behaviour change with default empty.
     shared_brain_namespace: str = ""
+    # Zusaetzliche Namespaces, die der Recall mitliest (z. B. migrierte
+    # Herkunfts-Namespaces wie mn:vela). Komma-getrennt ueber
+    # YANTRIKDB_EXTRA_RECALL_NAMESPACES. Leer = nur die Standardkette.
+    extra_recall_namespaces: tuple[str, ...] = ()
+    # Namespaces, die der Recall-WERKZEUG auf ausdrueckliche Anfrage lesen
+    # darf (Herkunftsbestand). Nicht Teil des automatischen Recalls: jede
+    # zusaetzliche Namespace-Abfrage kostet Retrieval-Zeit pro Turn.
+    heritage_namespaces: tuple[str, ...] = ()
     # Human-readable agent name used to tag shared-brain writes. Defaults
     # blank — provider auto-derives from agent_workspace when blank, so
     # this is mostly a manual override for explicit branding.
@@ -692,6 +710,14 @@ class YantrikDBConfig:
                 _profile_env("YANTRIKDB_RECALL_INCLUDES_CANDIDATES"),
                 default=False,
             ),
+            heritage_namespaces=tuple(
+                n.strip() for n in
+                _profile_env("YANTRIKDB_HERITAGE_NAMESPACES").split(",")
+                if n.strip()),
+            extra_recall_namespaces=tuple(
+                n.strip() for n in
+                _profile_env("YANTRIKDB_EXTRA_RECALL_NAMESPACES").split(",")
+                if n.strip()),
             shared_brain_namespace=_profile_env(
                 "YANTRIKDB_SHARED_BRAIN_NAMESPACE", "",
             ).strip(),
@@ -757,6 +783,10 @@ class YantrikDBConfig:
                 _profile_env("YANTRIKDB_INCLUDE_LEGACY_ACTOR_NAMESPACE_RECALL"),
                 default=True,
             ),
+            include_pre_workspace_recall=_parse_bool(
+                _profile_env("YANTRIKDB_INCLUDE_PRE_WORKSPACE_RECALL"),
+                default=False,
+            ),
             identity_map_path=_profile_env("YANTRIKDB_IDENTITY_MAP_PATH", ""),
             identity_map_json=_profile_env("YANTRIKDB_IDENTITY_MAP_JSON", ""),
             namespace=_profile_env("YANTRIKDB_NAMESPACE", DEFAULT_NAMESPACE),
@@ -772,6 +802,9 @@ class YantrikDBConfig:
             ),
             max_text_len=_parse_int(
                 _profile_env("YANTRIKDB_MAX_TEXT_LEN"), DEFAULT_MAX_TEXT_LEN,
+            ),
+            recall_includes_runtime=_parse_bool(
+                _profile_env("YANTRIKDB_RECALL_INCLUDES_RUNTIME"), default=False,
             ),
         )
 
@@ -817,6 +850,7 @@ class YantrikDBConfig:
             "owner_scoping",
             "include_base_namespace_recall",
             "include_legacy_actor_namespace_recall",
+            "include_pre_workspace_recall",
         }
         for key, val in overrides.items():
             if val in (None, ""):
