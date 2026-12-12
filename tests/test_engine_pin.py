@@ -79,6 +79,35 @@ def test_installed_engine_matches_the_pin():
     )
 
 
+def test_repo_pin_and_deployment_pin_do_not_drift_silently():
+    """Two carriers, two roles — and they must say which state they are in.
+
+    `~/.hermes/state/engine-pin.json` is the deployment truth (ADR-0145: manifest
+    sync + start-time guard). This repo file is the suite's expectation. When the
+    versions differ, the repo file has to declare `deployed = no`; when they are
+    equal it must not claim otherwise. A silent divergence is how "verified in
+    the repo" gets read as "running in production".
+    """
+    import json as _json
+
+    pin = _pin()
+    state = Path("/srv/companion/hermes_hugo/.hermes/state/engine-pin.json")
+    if not state.exists():
+        pytest.skip("no deployment pin on this host")
+    deployed_version = _json.loads(state.read_text())["engine"]["version"]
+    declared = pin.get("deployed", "").strip().lower()
+    if deployed_version == pin["version"]:
+        assert declared in ("yes", ""), (
+            f"repo pin and deployment pin agree on {deployed_version}, "
+            f"but this file declares deployed={declared!r}"
+        )
+    else:
+        assert declared == "no", (
+            f"repo pin says {pin['version']}, deployment runs {deployed_version} — "
+            "declare `deployed = no` (and the reason) instead of letting it look rolled out"
+        )
+
+
 def _requirements() -> list[str]:
     pyproject = (REPO / "pyproject.toml").read_text()
     block = re.search(r"dependencies\s*=\s*\[(.*?)\]", pyproject, re.S)

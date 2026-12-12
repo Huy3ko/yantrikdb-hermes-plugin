@@ -14,3 +14,12 @@ wheel   = yantrikdb-0.28.0-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64
 sha256  = 577bbc27748f680d2f27212c8871ec59f76cae1d8f1c5a783747c07405a8bab8
 source  = https://pypi.org/pypi/yantrikdb/0.28.0/json
 verified = 2026-12-12
+# Role: this file is the suite's expectation ("what was verified"), NOT the
+# deployment truth. The single source of intent for what runs is
+# ~/.hermes/state/engine-pin.json (ADR-0145) with the guard
+# ~/.hermes/scripts/engine_pin_guard.py as its enforcement. A divergence between
+# the two is a rollout state, not a bug: it says "verified, not yet deployed".
+# When they diverge, this file must say so explicitly:
+# 0.28.0 is verified here; production still runs the 0.25.0 from the deployment
+# pin. `deployed = no` says exactly that, so nobody reads "verified" as "rolled out".
+deployed = no
