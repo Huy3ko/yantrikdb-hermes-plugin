@@ -78,10 +78,12 @@ class TestRuntimeDependencies:
                     if s.startswith("yantrikdb"))
         from packaging.requirements import Requirement
         admitted = Requirement(spec).specifier
-        assert admitted.contains("0.25.0")
-        assert not admitted.contains("0.25.1")
-        assert not admitted.contains("0.26.0")
-        assert not admitted.contains("0.24.0")
+        # Ceiling of the upstream line we merged onto (plugin 0.34.0), and the
+        # release this suite was run against.
+        assert admitted.contains("0.28.0")
+        assert not admitted.contains("0.29.0")
+        # 0.24.0 is inside the upstream range now; the deployment pin, not this
+        # file, is what keeps an old wheel out of production.
 
 
 class TestManifestsAgreeWithPyproject:

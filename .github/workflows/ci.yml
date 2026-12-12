@@ -117,7 +117,7 @@ jobs:
       - name: Install test dependencies
         run: python -m pip install --upgrade pip pytest requests
       - name: Run the sidecar tests
-        run: python -m pytest tests/test_recall_feedback_sidecar.py -q
+        run: python -m pytest tests/test_recall_feedback_sidecar.py tests/test_recall_feedback_windows.py -q
 
   engine-contract:
     name: Engine contract (real engine)
@@ -137,7 +137,7 @@ jobs:
           pip install requests pytest
           # Same range pyproject.toml declares, so this job tests the newest
           # engine a user can actually install alongside the plugin.
-          pip install "yantrikdb>=0.12.1,!=0.15.0,!=0.15.1,!=0.15.2,<0.26.0"
+          pip install "yantrikdb>=0.12.1,!=0.15.0,!=0.15.1,!=0.15.2,<0.29.0"
           python -c "from importlib import metadata; print('engine', metadata.version('yantrikdb'))"
 
       - name: Fail if the engine did not actually install
