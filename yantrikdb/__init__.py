@@ -5606,11 +5606,120 @@ class YantrikDBMemoryProvider(MemoryProvider):
                     self._auto_acknowledge_pending_triggers()
                 if self._config.auto_gap_tasks and not self._maintenance_shutdown:
                     self._auto_gap_tasks()
+                if not self._maintenance_shutdown:
+                    self._sync_heartbeat_outcomes()
             return ok
         finally:
             self._maintenance_lock.release()
 
         return True
+
+    def _sync_heartbeat_outcomes(self) -> None:
+        """Proaktive Zustellungen als Erfahrung ins Gedaechtnis (12.12.2026).
+
+        Die Bruecke liegt **hier**, nicht in einem Cron: ein zweiter Prozess, der
+        in dieselbe WAL schreibt, hinterlaesst im laufenden Gateway ein Bild, das
+        die Engine fuer beschaedigt haelt ("database disk image is malformed") —
+        gemessen am 12.12., geheilt nur durch Neustart. Im Wartungszyklus laeuft
+        der Schritt mit derselben Verbindung wie alles andere und unter demselben
+        Lock.
+
+        Idempotenz ohne ``idempotency_key``: der Client kann ihn mit einem
+        Python-Embedder nicht setzen (die Engine verweigert zu Recht — der Vektor
+        entsteht ausserhalb). Stattdessen wird vor dem Schreiben geprueft, ob der
+        Text schon existiert; das ist seriell unter dem Lock, also ohne Wettlauf.
+
+        Nur **aufgeloeste** Zustellungen werden geschrieben (reagiert, oder
+        Fenster abgelaufen), und die vier Ebenen bleiben getrennt: ``delivered``,
+        ``reaction``, ``turn_outcome``, ``verifiable_result``.
+        """
+        try:
+            import os
+            import sqlite3
+            from pathlib import Path
+
+            home = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes"))
+            pulse = home / "plugin-data" / "heartbeat2" / "pulse.db"
+            if not pulse.is_file():
+                return
+            window_h = 6.0
+            con = sqlite3.connect(f"file:{pulse}?mode=ro", uri=True)
+            try:
+                rows = con.execute(
+                    "select id, title, kind, engaged, ignored_streak, fires, last_fired_at "
+                    "from wakes where delivered = 1"
+                ).fetchall()
+                turns = {
+                    wid: oc
+                    for wid, oc in con.execute(
+                        "select wake_id, outcome from occurrences where outcome is not null "
+                        "order by ended_at"
+                    ).fetchall()
+                }
+            finally:
+                con.close()
+
+            now = time.time()
+            written = 0
+            for wid, title, kind, engaged, ignored, fires, last_fired in rows:
+                if not last_fired:
+                    continue
+                age_h = (now - last_fired) / 3600.0
+                if engaged:
+                    verdict = "engaged"
+                    reason = f"Mensch hat innerhalb {window_h:g} h geantwortet"
+                elif ignored and age_h > window_h:
+                    verdict = "ignored"
+                    reason = (
+                        f"zugestellt, {ignored} Fenster ohne Antwort "
+                        f"(zuletzt vor {age_h:.1f} h)"
+                    )
+                else:
+                    continue  # noch offen — kein Record, keine Behauptung
+                text = f"Proaktiver Vorschlag «{title}» (Art: {kind}): {verdict}. {reason}."
+
+                # Steht der Record schon da? Schreibfrei geprueft.
+                try:
+                    seen = self._client.recall(
+                        query=text, top_k=3, skip_reinforce=True,
+                    ).get("results", [])
+                except YantrikDBError:
+                    # HTTP-Backend kennt skip_reinforce nicht — dort wird nicht
+                    # geprueft und deshalb auch nicht geschrieben.
+                    return
+                if any((r.get("text") or "").startswith(text[:60]) for r in seen):
+                    continue
+
+                self._client.remember(
+                    text,
+                    namespace=self._namespace,
+                    importance=0.45,
+                    domain="ops",
+                    memory_type="semantic",
+                    metadata={
+                        "signal_class": "outcome",
+                        "source": "heartbeat2",
+                        "wake_id": wid,
+                        "wake_kind": kind,
+                        "delivered": True,
+                        "reaction": verdict,
+                        "turn_outcome": turns.get(wid),
+                        "verifiable_result": None,
+                        "verdict": verdict,
+                        "fires": fires,
+                        "engagement_window_hours": window_h,
+                    },
+                )
+                written += 1
+                if written >= 20:  # begrenzt je Zyklus
+                    break
+            if written:
+                logger.info(
+                    "YantrikDB maintenance: %d Outcome-Record(s) aus HeartBeat uebernommen",
+                    written,
+                )
+        except Exception as e:  # noqa: BLE001 — eine Bruecke darf die Wartung nie kippen
+            logger.debug("YantrikDB heartbeat-outcome bridge skipped: %s", e)
 
     def _auto_gap_tasks(self) -> None:
         """Convert recurring knowledge gaps into durable tasks (v0.8).
