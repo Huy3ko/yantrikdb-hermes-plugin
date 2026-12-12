@@ -828,6 +828,8 @@ class EmbeddedYantrikDBClient:
         include_superseded: bool = False,
         as_of: float | None = None,
         query_embedding: list[float] | None = None,
+        skip_reinforce: bool = False,
+        include_consolidated: bool = False,
     ) -> dict[str, Any]:
         try:
             if as_of is not None:
@@ -849,6 +851,15 @@ class EmbeddedYantrikDBClient:
                     domain=domain,
                     memory_type=memory_type,
                     include_superseded=bool(include_superseded),
+                    # Zwei Schalter, die die Engine seit langem hat und die der
+                    # Client nicht anbot: ein Lesemodus (`skip_reinforce`) und
+                    # die Sichtbarkeit konsolidierter Quellen
+                    # (`include_consolidated`, Engine-Vorgabe false). Ohne den
+                    # ersten verstaerkt jeder Messlauf die Treffer; ohne den
+                    # zweiten nimmt Konsolidierung Quellen aus dem Abruf, was
+                    # ADR-0142 ausdruecklich verbietet.
+                    skip_reinforce=bool(skip_reinforce),
+                    include_consolidated=bool(include_consolidated),
                 )
         except Exception as e:
             raise _map_engine_error("recall", e) from e

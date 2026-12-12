@@ -293,6 +293,16 @@ class YantrikDBConfig:
     # to `full` and paying for every tool on every turn. Comma-separated in
     # YANTRIKDB_TOOL_EXTRA; ignored when tool_profile == "full".
     tool_extra: list[str] = field(default_factory=list)
+    # recall_includes_consolidated (12.12.2026): konsolidierte Quellen bleiben
+    # abrufbar. Die Engine nimmt `consolidation_status='consolidated'` nur mit
+    # `include_consolidated=True` in den Abruf auf — Vorgabe im Engine-Code ist
+    # false. ADR-0142 verlangt ausdruecklich, dass Konsolidierung Quellen nicht
+    # aus dem Recall nimmt; ohne diesen Schalter tat sie es stillschweigend.
+    # **Opt-in, nicht Vorgabe:** ein „plain recall" darf keine zusaetzlichen
+    # Parameter senden — der Client muss auch gegen aeltere Engines laufen, die
+    # das Feld nicht kennen (Manifest erlaubt >=0.12.1). Wer ADR-0142 will,
+    # setzt YANTRIKDB_RECALL_INCLUDES_CONSOLIDATED=true.
+    recall_includes_consolidated: bool = False
     # share_engine (v0.9.3): reuse ONE in-process engine per (db_path +
     # embedder config) instead of constructing a fresh one per provider.
     # Hermes builds a provider per agent/session and they all resolve to the

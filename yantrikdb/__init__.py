@@ -2461,11 +2461,17 @@ class YantrikDBMemoryProvider(MemoryProvider):
         include_superseded: bool = False,
         as_of: float | None = None,
         include_suppressed: bool = False,
+        include_consolidated: bool = False,
     ) -> list[dict[str, Any]]:
         client = self._require_client()
         extra: dict[str, Any] = {}
         if include_superseded:
             extra["include_superseded"] = True
+        # ADR-0142: Konsolidierung darf Quellen nicht aus dem Recall nehmen.
+        # Die Engine tut das per Vorgabe (include_consolidated=false); hier wird
+        # sie ausdruecklich mitgenommen.
+        if include_consolidated:
+            extra["include_consolidated"] = True
         if as_of is not None:
             extra["as_of"] = as_of
         # Query-Vektor EINMAL berechnen: jede Namespace-Abfrage wuerde sonst
@@ -2722,7 +2728,13 @@ class YantrikDBMemoryProvider(MemoryProvider):
                 # exactly the disagreement between the two surfaces this PR
                 # removes. The formatter still caps the rendered block at 5.
                 fetch_k = 40
-                results = self._recall_with_base_fallback(query, top_k=fetch_k)
+                results = self._recall_with_base_fallback(
+                    query,
+                    top_k=fetch_k,
+                    include_consolidated=getattr(
+                        cfg, "recall_includes_consolidated", False
+                    ) if cfg is not None else False,
+                )
                 if cfg is not None:
                     results = [
                         r for r in results
@@ -3541,6 +3553,9 @@ class YantrikDBMemoryProvider(MemoryProvider):
             include_superseded=bool(args.get("include_superseded")),
             as_of=parsed_as_of,
             include_suppressed=include_suppressed,
+            include_consolidated=getattr(
+                self._config, "recall_includes_consolidated", False
+            ),
         )
         if not include_candidates:
             results = [
