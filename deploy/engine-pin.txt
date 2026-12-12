@@ -20,6 +20,8 @@ verified = 2026-12-12
 # ~/.hermes/scripts/engine_pin_guard.py as its enforcement. A divergence between
 # the two is a rollout state, not a bug: it says "verified, not yet deployed".
 # When they diverge, this file must say so explicitly:
-# 0.28.0 is verified here; production still runs the 0.25.0 from the deployment
-# pin. `deployed = no` says exactly that, so nobody reads "verified" as "rolled out".
-deployed = no
+# Rolled out 2026-12-12 13:59: the gateway loads engine 0.28.0 from
+# installs/.../environments/9ba643e... and the plugin tree is this commit.
+# Verified after the restart: .so in /proc/<pid>/maps, dist-info 0.28.0,
+# no yantrikdb error lines, store schema 56, namespaces unchanged.
+deployed = yes
