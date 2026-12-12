@@ -1,0 +1,16 @@
+# Deployment pin — the ONE engine wheel this installation was verified against.
+#
+# The repository manifest admits a range (upstream policy; plugin 0.34.0 admits
+# `>=0.12.1,!=0.15.0,!=0.15.1,!=0.15.2,<0.29.0`). That range is a claim about
+# what upstream supports, not about what we have run. This file is what "run
+# here" means, and `tests/test_engine_pin.py` keeps the two from drifting apart.
+#
+# Verified 2026-12-12 by running the plugin test suite against this wheel:
+# 14 failed / 732 passed. The same 14 fail on the pre-merge branch and on the
+# upstream tree, and the failure set is identical under 0.25.0 — they are not
+# engine-caused. See the project note `04-merge-abnahme.md`.
+version = 0.28.0
+wheel   = yantrikdb-0.28.0-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+sha256  = 577bbc27748f680d2f27212c8871ec59f76cae1d8f1c5a783747c07405a8bab8
+source  = https://pypi.org/pypi/yantrikdb/0.28.0/json
+verified = 2026-12-12
