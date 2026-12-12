@@ -14,6 +14,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+try:
+    from _engine_probe import engine_available
+except ImportError:  # pragma: no cover
+    from tests._engine_probe import engine_available
+
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
@@ -225,28 +230,10 @@ class TestInitialize:
 # ---------------------------------------------------------------------------
 
 
-def _engine_available() -> bool:
-    """Is the native engine wheel installed in this environment?
+# Die Verfuegbarkeitsprobe liegt zentral: eine prozessweite Antwort,
+# unabhaengig davon, welches Paket schon importiert ist.
+_engine_available = engine_available
 
-    CI installs the plugin's pure-Python dependencies but not the engine, so a
-    test that constructs an EmbeddedYantrikDBClient must skip rather than fail
-    there. Same guard the rest of the suite uses (test_semantic_contract).
-    """
-    import importlib.util as _ilu
-    import sys as _sys
-    from pathlib import Path as _Path
-
-    repo = _Path(__file__).resolve().parent.parent
-    saved = list(_sys.path)
-    try:
-        for entry in ("", str(repo)):
-            while entry in _sys.path:
-                _sys.path.remove(entry)
-        return _ilu.find_spec("yantrikdb._yantrikdb_rust") is not None
-    except (ImportError, ValueError):
-        return False
-    finally:
-        _sys.path[:] = saved
 
 
 EXPECTED_TOOL_NAMES = {

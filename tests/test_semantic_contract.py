@@ -24,21 +24,19 @@ from pathlib import Path
 
 import pytest
 
+try:
+    from _engine_probe import engine_available
+except ImportError:  # pragma: no cover
+    from tests._engine_probe import engine_available
+
 _REPO = Path(__file__).resolve().parent.parent
 _BENCH = _REPO / "benchmarks"
 
 
-def _engine_available() -> bool:
-    saved = list(sys.path)
-    try:
-        for entry in ("", str(_REPO)):
-            while entry in sys.path:
-                sys.path.remove(entry)
-        return importlib.util.find_spec("yantrikdb._yantrikdb_rust") is not None
-    except (ImportError, ValueError):
-        return False
-    finally:
-        sys.path[:] = saved
+# Die Verfuegbarkeitsprobe liegt zentral: eine prozessweite Antwort,
+# unabhaengig davon, welches Paket schon importiert ist.
+_engine_available = engine_available
+
 
 
 pytestmark = pytest.mark.skipif(
