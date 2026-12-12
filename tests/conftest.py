@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import sys
 import types
 from abc import ABC, abstractmethod
@@ -16,6 +17,22 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+
+# A test must not inherit the operator's deployment environment. On a host that
+# runs Hermes with the plugin installed, `YANTRIKDB_*` (tool profile extras,
+# skills, namespaces, embedder) is set for the *service*; without this fixture
+# the suite reads those values and reports failures that no clean CI sees.
+# Measured 2026-12-12: 14 failures with the service environment, 1 without —
+# 13 of the 14 were environment bleed, not code.
+_HERMETIC_PREFIXES = ("YANTRIKDB_",)
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in list(os.environ):
+        if name.startswith(_HERMETIC_PREFIXES):
+            monkeypatch.delenv(name, raising=False)
+
 
 _ROOT = Path(__file__).resolve().parent.parent / "yantrikdb"
 _PKG = "yantrikdb_plugin_under_test"

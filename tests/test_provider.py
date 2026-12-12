@@ -781,10 +781,25 @@ class TestHandleToolCall:
         assert json.loads(out)["results"][0]["why_retrieved"] == []
 
     def test_recall_caps_top_k_at_50(self, provider, mock_client):
-        provider.handle_tool_call(
-            "yantrikdb_recall", {"query": "x", "top_k": 200},
+        """The cap is on what the caller receives, not on the engine call.
+
+        The tool over-fetches on purpose (candidates, runtime events and
+        suppressed classes are filtered after ranking), so the engine call is
+        allowed to ask for more. Pinning the engine argument here made a
+        deliberate over-fetch look like a broken cap.
+        """
+        mock_client.recall.return_value = {
+            "results": [
+                {"rid": f"r{i}", "text": f"fact {i}", "score": 0.9 - i / 1000}
+                for i in range(200)
+            ]
+        }
+        out = json.loads(
+            provider.handle_tool_call("yantrikdb_recall", {"query": "x", "top_k": 200})
         )
-        assert mock_client.recall.call_args.kwargs["top_k"] == 50
+        assert len(out["results"]) <= 50
+        asked = mock_client.recall.call_args.kwargs["top_k"]
+        assert 50 <= asked <= 200, f"over-fetch {asked} outside the documented band"
 
     def test_forget_dispatches(self, provider, mock_client):
         out = provider.handle_tool_call("yantrikdb_forget", {"rid": "r1"})
