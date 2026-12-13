@@ -45,9 +45,10 @@ def test_include_consolidated_reaches_the_engine(embedded, monkeypatch):
     assert c._db.recall.call_args.kwargs["include_consolidated"] is True
 
 
-def test_defaults_stay_false(embedded, monkeypatch):
+def test_defaults_are_not_forwarded(embedded, monkeypatch):
+    """Only what was asked for is forwarded: older engines lack the keywords."""
     c = _client(embedded, monkeypatch)
     c.recall("q")
     kw = c._db.recall.call_args.kwargs
-    assert kw["skip_reinforce"] is False
-    assert kw["include_consolidated"] is False
+    assert "skip_reinforce" not in kw
+    assert "include_consolidated" not in kw
