@@ -1727,6 +1727,9 @@ class YantrikDBMemoryProvider(MemoryProvider):
         self._maintenance_shutdown = False
         self._last_maintenance_ok_at = 0.0
         self._maintenance_failures = 0
+        #: Last measured conflict backlog: {new, open, routed, resolved}.
+        #: Empty until the first maintenance pass; surfaced by `_do_stats`.
+        self._maintenance_conflicts: dict[str, int] = {}
         # Observability for the cadence: a skip is a decision, not silence.
         # The state is one of idle | skipped | running | completed | failed;
         # `_maintenance_skip_reason` names the gate that returned early.
@@ -3922,6 +3925,8 @@ class YantrikDBMemoryProvider(MemoryProvider):
         # Maintenance state, from the lifecycle work (#122): a failed pass used to be
         # invisible, and a monotonic clock means nothing outside this process.
         last_ok = self._last_maintenance_ok_at or None
+        if self._maintenance_conflicts:
+            payload["conflicts"] = dict(self._maintenance_conflicts)
         payload["maintenance"] = {
             "consecutive_failures": self._maintenance_failures,
             "last_ok_at": (
@@ -5630,6 +5635,13 @@ class YantrikDBMemoryProvider(MemoryProvider):
                 # A teardown that began during the pass must not start NEW writes; the
                 # lock is still held, but the flag is authoritative for intent.
                 self._maintenance_failures = 0
+                # Make the conflict backlog visible. Auto-resolve is off by choice, so
+                # `think_conflicts_found` alone reads like "no conflicts" while a
+                # backlog can sit unresolved -- and every high/critical one is waiting
+                # for a human who does not know it exists.
+                self._maintenance_conflicts = self._conflict_backlog(
+                    found=stats.get("conflicts_found"),
+                )
                 # Wall-clock, because this value is surfaced outside the process.
                 self._last_maintenance_ok_at = time.time()
                 # Still inside the lock: these write, and the cycle is not done until
@@ -5753,6 +5765,43 @@ class YantrikDBMemoryProvider(MemoryProvider):
                 )
         except Exception as e:  # noqa: BLE001 — eine Bruecke darf die Wartung nie kippen
             logger.debug("YantrikDB heartbeat-outcome bridge skipped: %s", e)
+
+    def _conflict_backlog(self, *, found: int | None = None) -> dict[str, int]:
+        """Count the open conflict backlog, split by who has to act.
+
+        `new`       — conflicts this pass surfaced (`think_conflicts_found`).
+        `open`      — every conflict still unresolved.
+        `routed`    — open ones with high/critical priority: the engine never
+                      auto-resolves those, they wait for a human.
+        `resolved`  — how many fewer are open than after the previous pass
+                      (auto-resolve is off, so this is normally 0 and says so).
+
+        Never fatal: a backlog read must not fail a maintenance pass.
+        """
+        previous = self._maintenance_conflicts.get("open", 0)
+        try:
+            items = self._require_client().conflicts().get("conflicts", [])
+        except Exception as e:  # noqa: BLE001
+            logger.debug("YantrikDB conflict backlog unreadable: %s", e)
+            return {"new": int(found or 0), "open": previous, "routed": 0, "resolved": 0}
+        open_items = [c for c in items if (c.get("status") or "open") == "open"]
+        routed = [
+            c for c in open_items
+            if str(c.get("priority") or "").lower() in ("high", "critical")
+        ]
+        backlog = {
+            "new": int(found or 0),
+            "open": len(open_items),
+            "routed": len(routed),
+            "resolved": max(0, previous - len(open_items)),
+        }
+        if backlog["open"]:
+            logger.info(
+                "YantrikDB maintenance: %d conflict(s) still open (%d high/critical, "
+                "waiting for a human); %d new this pass, %d resolved. Auto-resolve is off.",
+                backlog["open"], backlog["routed"], backlog["new"], backlog["resolved"],
+            )
+        return backlog
 
     def _auto_gap_tasks(self) -> None:
         """Convert recurring knowledge gaps into durable tasks (v0.8).
