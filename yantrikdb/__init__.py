@@ -203,6 +203,14 @@ _BREAKER_THRESHOLD = 5
 _BREAKER_COOLDOWN = 120.0
 
 _PREFETCH_JOIN_SECS = 3.0
+# Maintenance calls are never retried inside a pass: a transient POST failure
+# may mean the engine committed the request before the response was lost.
+# Bounded wait for the maintenance lock at teardown: the pass may be stuck inside the
+# engine, which cannot be cancelled from Python. The wait keeps teardown prompt.
+_MAINTENANCE_SHUTDOWN_WAIT = 5.0
+# Upper bound on concurrent prefetch workers. Reaching it skips the NEW request
+# (no queueing), so one slow recall never delays the following turns.
+_PREFETCH_MAX_WORKERS = 2
 # Namespace scope diagnostics: a three-state lifecycle instead of a one-shot bool.
 _SCOPE_TTL_SECONDS = 600.0
 _SCOPE_RETRY_BACKOFF_TURNS = 3
@@ -2386,6 +2394,11 @@ class YantrikDBMemoryProvider(MemoryProvider):
         # resurrect a slot (its publication check fails in _publish_prefetch).
         with self._prefetch_lock:
             self._session_generation += 1
+            # The maintenance cadence is per session. Without this reset the new
+            # session inherits the claimed turn of the one we left, sees
+            # `turn - claimed_turn < cadence` and skips maintenance for its whole
+            # lifetime — which is why `initialize()` resets the same marker.
+            self._last_maintenance_turn = 0
             self._prefetch_generation += 1
             self._prefetch_pending = None
             self._prefetch_active_session = ""
@@ -3144,7 +3157,10 @@ class YantrikDBMemoryProvider(MemoryProvider):
                 except AttributeError as e:
                     # Raised from inside a method that exists: a defect in that path,
                     # not a missing capability.
-                    note("failed", "attribute-error")
+                    # An AttributeError inside a backend says the request may or may
+                    # not have been submitted; only the round trip could tell. "failed"
+                    # would claim a rejection the code cannot establish.
+                    note("unknown", "attribute-error")
                     logger.debug("YantrikDB record_turn raised AttributeError internally: %s", e)
                     return
                 except YantrikDBAuthError as e:
@@ -3875,11 +3891,21 @@ class YantrikDBMemoryProvider(MemoryProvider):
             # wait for the lock. Re-check under the lock, then refuse.
             self._maintenance_lock.release()
             return tool_error("maintenance is stopping")
+        # This is a real maintenance pass: report it like the periodic cadence does,
+        # otherwise a user-triggered think leaves the state at whatever the last
+        # background pass said ("a skip is a decision, not silence").
+        self._maintenance_state = "running"
+        self._maintenance_skip_reason = ""
         try:
             resp = self._require_client().think(
                 run_pattern_mining=bool(args.get("run_pattern_mining", False)),
                 consolidation_limit=args.get("consolidation_limit"),
             )
+        except BaseException:
+            self._maintenance_state = "failed"
+            raise
+        else:
+            self._maintenance_state = "completed"
         finally:
             self._maintenance_lock.release()
         self._record_success()
@@ -4226,13 +4252,32 @@ class YantrikDBMemoryProvider(MemoryProvider):
                     result["consolidate_error"] = "another maintenance pass is running"
                     result["consolidated"] = 0
                 else:
+                    # Report the pass in the same state machine the cadence uses;
+                    # otherwise a consolidate leaves whatever the last background
+                    # pass said.
+                    self._maintenance_state = "running"
+                    self._maintenance_skip_reason = ""
                     try:
                         think = client.think(run_pattern_mining=False)
                         result["consolidated"] = think.get("consolidation_count", 0)
                         result["conflicts_found"] = think.get("conflicts_found", 0)
+                        self._maintenance_state = "completed"
                     except YantrikDBError as e:
+                        self._maintenance_state = "failed"
+                        result["consolidated"] = 0
                         result["consolidate_error"] = str(e)
+                    except Exception as e:
+                        # settle the state for every outcome, not only the engine's
+                        # own error type: a TypeError from a changed signature or an
+                        # AttributeError from a non-dict return used to leave it at
+                        # "running" forever on this entry point.
+                        self._maintenance_state = "failed"
+                        result["consolidated"] = 0
+                        result["consolidate_error"] = f"{type(e).__name__}: {e}"
+                        logger.exception("YantrikDB consolidate failed")
                     finally:
+                        if self._maintenance_state == "running":
+                            self._maintenance_state = "failed"
                         self._maintenance_lock.release()
             forget_rids = _coerce_str_list(args.get("forget_rids"))
             if forget_rids:
@@ -5593,19 +5638,50 @@ class YantrikDBMemoryProvider(MemoryProvider):
         else:
             logger.debug("YantrikDB %s think failed: %s", reason, error)
 
-    def _run_maintenance(self, *, reason: str) -> bool:
+    def _run_maintenance(self, *, reason: str, outcome: list[str] | None = None) -> bool:
         """Consolidate, then close the self-directing loop — under one lock, end to end.
 
         Shared by session end, the periodic cadence and the explicit think tool so the
         work never depends on how the host happens to bound sessions. The lock covers
         the **whole** cycle (think, trigger drain, gap tasks): those steps write, and a
         second pass entering between them would interleave writes on the same records.
+
+        ``outcome`` is the caller-owned tri-state channel. The periodic thread passes a
+        local list and decides from it, instead of reading ``_maintenance_state`` after
+        another pass may already have overwritten it.
         """
+        def settle(result: str, skip_reason: str = "") -> None:
+            # A caller that merely skipped must not overwrite the state of a
+            # pass that is actually running. The shared state is observability:
+            # "skipped" belongs to this caller, "running" to the lock holder.
+            # The caller-owned outcome list still records the skip, so the
+            # periodic thread's decision is unaffected.
+            if result == "skipped" and self._maintenance_state == "running":
+                if outcome is not None:
+                    outcome.append("skipped")
+                return
+            # A skip that does become the shown state names its gate, in the same
+            # vocabulary as _maintenance_skip(), so stats never pair "skipped"
+            # with a stale or empty reason.
+            if result == "skipped":
+                self._maintenance_skip_reason = skip_reason
+            self._maintenance_state = result
+            if outcome is not None:
+                outcome.append(result)
+
         if self._client is None or self._config is None:
+            settle("skipped", "no_client")
             return False
-        if self._breaker_open() or self._maintenance_shutdown:
+        if self._breaker_open():
+            settle("skipped", "breaker_open")
+            return False
+        if self._maintenance_shutdown:
+            settle("skipped", "stopping")
             return False
         if not self._maintenance_lock.acquire(blocking=False):
+            # Another pass holds the lock: that is serialization working, not a
+            # failure. Recorded as a skip so the cadence does not warn about it.
+            settle("skipped", "pass_running")
             logger.debug("YantrikDB maintenance skipped (%s): another pass is running", reason)
             return False
         try:
@@ -5640,8 +5716,8 @@ class YantrikDBMemoryProvider(MemoryProvider):
                 logger.info(
                     "YantrikDB %s think: consolidated=%s conflicts=%s duration_ms=%s",
                     reason,
-                    stats.get("consolidation_count"),
-                    stats.get("conflicts_found"),
+                    stats.get("think_consolidations", stats.get("consolidation_count")),
+                    stats.get("think_conflicts_found", stats.get("conflicts_found")),
                     stats.get("duration_ms"),
                 )
                 # `diagnostics` is the operating channel for phases that could not
@@ -5700,7 +5776,7 @@ class YantrikDBMemoryProvider(MemoryProvider):
                 # backlog can sit unresolved -- and every high/critical one is waiting
                 # for a human who does not know it exists.
                 self._maintenance_conflicts = self._conflict_backlog(
-                    found=stats.get("conflicts_found"),
+                    found=stats.get("think_conflicts_found", stats.get("conflicts_found")),
                 )
                 # Wall-clock, because this value is surfaced outside the process.
                 self._last_maintenance_ok_at = time.time()
@@ -5713,11 +5789,10 @@ class YantrikDBMemoryProvider(MemoryProvider):
                     self._auto_gap_tasks()
                 if not self._maintenance_shutdown:
                     self._sync_heartbeat_outcomes()
+            settle("completed" if ok else "failed")
             return ok
         finally:
             self._maintenance_lock.release()
-
-        return True
 
     def _sync_heartbeat_outcomes(self) -> None:
         """Proaktive Zustellungen als Erfahrung ins Gedaechtnis (12.12.2026).
@@ -6185,46 +6260,63 @@ class YantrikDBMemoryProvider(MemoryProvider):
         self._maintenance_state = "running"
 
         def _run() -> None:
+            ok = False
+            outcome: list[str] = []
             try:
-                # _run_maintenance already runs auto-ack + gap-tasks when
-                # configured; calling them again here drained triggers and
-                # scanned gaps twice per cadence — wasted round-trips today,
-                # a double-write the moment either helper gains a
-                # non-idempotent step (2026-08-15 downstream audit).
-                ok = self._run_maintenance(reason="periodic")
-            except YantrikDBError as e:
-                logger.warning("YantrikDB periodic maintenance failed: %s", e)
-                ok = False
-            if ok:
-                self._maintenance_state = "completed"
-                return
-            self._maintenance_state = "failed"
-            # The slot was claimed before the pass started, so a failed pass
-            # would otherwise look like a completed one to the next turn. Give
-            # the turn slot back; the wall-clock floor keeps retries throttled.
-            #
-            # Only if no new session has started since the claim. A pass can
-            # outlive its session: `initialize()` resets the marker to 0 for the
-            # new session, and writing `prev_turn` back afterwards would hand
-            # that session a stale cadence position — the exact symptom #134
-            # fixed. The generation is the whole guard: `initialize()` is the
-            # only writer besides the claim and always bumps it, and no second
-            # claim can happen while this pass's thread is alive. A turn-number
-            # comparison would add nothing, and could not tell sessions apart
-            # once the new one reaches the same number.
-            if getattr(self, "_session_generation", 0) == claimed_generation:
-                self._last_maintenance_turn = prev_turn
-                logger.warning(
-                    "YantrikDB periodic maintenance did not complete — turn slot released, "
-                    "next attempt bound by the %ss minimum interval",
-                    cfg.maintenance_min_interval_seconds,
-                )
-            else:
-                logger.debug(
-                    "YantrikDB periodic maintenance did not complete — marker belongs to a "
-                    "newer session; left at %s (claimed %s in generation %s)",
-                    self._last_maintenance_turn, claimed_turn, claimed_generation,
-                )
+                try:
+                    # _run_maintenance already runs auto-ack + gap-tasks when
+                    # configured; calling them again here drained triggers and
+                    # scanned gaps twice per cadence — wasted round-trips today,
+                    # a double-write the moment either helper gains a
+                    # non-idempotent step (2026-08-15 downstream audit).
+                    ok = self._run_maintenance(reason="periodic", outcome=outcome)
+                except YantrikDBError as e:
+                    if not outcome:
+                        outcome.append("failed")
+                    logger.warning("YantrikDB periodic maintenance failed: %s", e)
+                except Exception:  # noqa: BLE001 - the state must settle either way
+                    # Anything else (a TypeError from a changed engine signature, a
+                    # KeyError in a helper) used to kill the thread with the state
+                    # still "running" and the cadence slot unrestored, so the next
+                    # turns reported a pass that never ended. SystemExit and
+                    # KeyboardInterrupt are not ours to swallow.
+                    if not outcome:
+                        outcome.append("failed")
+                    logger.exception("YantrikDB periodic maintenance raised")
+            finally:
+                # Settles from the thread's own outcome, not from shared state that
+                # another pass may have overwritten between the lock-busy branch and
+                # this point.
+                result = outcome[-1] if outcome else ("completed" if ok else "failed")
+                if result == "completed":
+                    self._maintenance_state = "completed"
+                elif result == "skipped":
+                    # Another pass held the lock; that is serialization working,
+                    # not a failure. Do not turn it into a warning.
+                    pass
+                else:
+                    self._maintenance_state = "failed"
+                    # The slot was claimed before the pass started, so a failed
+                    # pass would otherwise look like a completed one to the next
+                    # turn. Give it back, but only if no new session started
+                    # since the claim: `initialize()` and `on_session_switch()`
+                    # both reset the marker for the new session, and writing
+                    # `prev_turn` back afterwards would hand that session a
+                    # stale cadence position — the symptom #134 fixed.
+                    if getattr(self, "_session_generation", 0) == claimed_generation:
+                        self._last_maintenance_turn = prev_turn
+                        logger.warning(
+                            "YantrikDB periodic maintenance did not complete — turn slot "
+                            "released, next attempt bound by the %ss minimum interval",
+                            cfg.maintenance_min_interval_seconds,
+                        )
+                    else:
+                        logger.debug(
+                            "YantrikDB periodic maintenance did not complete — marker "
+                            "belongs to a newer session; left at %s (claimed %s in "
+                            "generation %s)",
+                            self._last_maintenance_turn, claimed_turn, claimed_generation,
+                        )
 
         self._maintenance_thread = threading.Thread(
             target=_run, daemon=True, name="yantrikdb-maintenance",
