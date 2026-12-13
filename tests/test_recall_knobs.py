@@ -45,6 +45,13 @@ def test_include_consolidated_reaches_the_engine(embedded, monkeypatch):
     assert c._db.recall.call_args.kwargs["include_consolidated"] is True
 
 
+def test_query_embedding_is_refused_with_as_of(embedded, monkeypatch):
+    """The historical branch takes no embedding; refusing beats a silent drop."""
+    c = _client(embedded, monkeypatch)
+    with pytest.raises(embedded.YantrikDBClientError):
+        c.recall("q", as_of=1.0, query_embedding=[0.0] * 8)
+
+
 def test_defaults_are_not_forwarded(embedded, monkeypatch):
     """Only what was asked for is forwarded: older engines lack the keywords."""
     c = _client(embedded, monkeypatch)

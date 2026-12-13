@@ -2608,7 +2608,9 @@ class YantrikDBMemoryProvider(MemoryProvider):
         # Aktivierungsregel an der EINEN Stelle, durch die alle Recall-Pfade
         # laufen (Tool, Prefetch, on_pre_compress). Filter und Rang passieren
         # vor jedem top_k-Schnitt des Aufrufers.
-        from .activation import annotate as _annotate, is_visible as _visible, rerank as _rerank
+        from .activation import annotate as _annotate
+        from .activation import is_visible as _visible
+        from .activation import rerank as _rerank
         visible = [r for r in merged if _visible(r, include_suppressed=include_suppressed)]
         return [_annotate(r) for r in _rerank(visible)]
 
@@ -3024,7 +3026,7 @@ class YantrikDBMemoryProvider(MemoryProvider):
                                 "runtime_marker": runtime["marker"],
                                 "session_id": snapshot_sid,
                                 "role": "system_notification",
-                                **(({"message_uid": uid_by_role["user"]} if uid_by_role.get("user") else {})),
+                                **({"message_uid": uid_by_role["user"]} if uid_by_role.get("user") else {}),
                                 **self._write_scope_metadata(),
                             },
                         )
@@ -3266,8 +3268,6 @@ class YantrikDBMemoryProvider(MemoryProvider):
             # One remember() per candidate: a guard before the stage cannot cover this.
             if guard is not None and not guard():
                 return
-            slot = getattr(c, "slot", "") or ""
-            value = getattr(c, "value", "") or ""
             modality = getattr(c, "modality", "asserted")
             if write_modality == "asserted" and modality != "asserted":
                 self._extraction_note("discarded", f"modality-{modality}")
@@ -5684,6 +5684,10 @@ class YantrikDBMemoryProvider(MemoryProvider):
             settle("skipped", "pass_running")
             logger.debug("YantrikDB maintenance skipped (%s): another pass is running", reason)
             return False
+        # We hold the lock: this caller owns the pass. Only now may the shared
+        # state say "running" — a skipped caller never overwrites a running one.
+        self._maintenance_state = "running"
+        self._maintenance_skip_reason = ""
         try:
             stats: dict[str, Any] = {}
             ok = True
@@ -6257,7 +6261,10 @@ class YantrikDBMemoryProvider(MemoryProvider):
         claimed_generation = getattr(self, "_session_generation", 0)
         self._last_maintenance_turn = claimed_turn
         self._last_maintenance_at = now
-        self._maintenance_state = "running"
+        # Do NOT claim "running" here: the pass may still be skipped by the
+        # breaker/shutdown/no-client gates. `_run_maintenance` sets "running"
+        # only after it actually holds the lock, so a skipped owner can record
+        # "skipped" and an external caller cannot mask a running pass.
 
         def _run() -> None:
             ok = False

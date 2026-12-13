@@ -146,6 +146,34 @@ def test_every_skip_in_run_maintenance_names_its_gate(provider_module, mock_clie
         p._maintenance_lock.release()
 
 
+def test_owner_skip_after_a_completed_pass_is_visible(provider_module, mock_client, monkeypatch, tmp_path):
+    """A pass that owns the lock but skips must show skipped, not a stale state."""
+    p = _provider(provider_module, mock_client, monkeypatch, tmp_path)
+    p._maintenance_state = "completed"
+    p._maintenance_shutdown = True
+    outcome: list[str] = []
+    ok = p._run_maintenance(reason="probe", outcome=outcome)
+    assert ok is False
+    assert outcome == ["skipped"]
+    assert p._maintenance_state == "skipped"
+    assert p._maintenance_skip_reason == "stopping"
+
+
+def test_periodic_thread_does_not_claim_running_before_the_pass(provider_module, mock_client, monkeypatch, tmp_path):
+    """The thread must not make a not-yet-started pass look running."""
+    p = _provider(provider_module, mock_client, monkeypatch, tmp_path)
+    seen: list[str] = []
+
+    def fake(reason, outcome=None):
+        seen.append(p._maintenance_state)
+        return False
+
+    p._run_maintenance = fake
+    _open_floor(p)
+    _tick(p, CADENCE)
+    assert "running" not in seen, f"thread pre-claimed running: {seen}"
+
+
 def test_failed_pass_releases_the_turn_slot(provider_module, mock_client, monkeypatch, tmp_path):
     """The slot is claimed before the pass starts; a failure must give it back."""
     p = _provider(provider_module, mock_client, monkeypatch, tmp_path)

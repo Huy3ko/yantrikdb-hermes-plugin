@@ -848,6 +848,15 @@ class EmbeddedYantrikDBClient:
                 "skip_reinforce/include_consolidated are not available with as_of: "
                 "the engine's historical recall takes neither switch"
             )
+        if as_of is not None and query_embedding is not None:
+            # The historical branch calls recall_as_of without an embedding, so a
+            # supplied vector would be silently ignored. Refuse it for the same
+            # reason as the two read knobs: a result that ignores what was asked
+            # for is worse than an error.
+            raise YantrikDBClientError(
+                "query_embedding is not available with as_of: the engine's "
+                "historical recall takes no embedding"
+            )
         # Only forward what was asked for. Passing `skip_reinforce=False` to an
         # engine that predates the keyword would be a TypeError, and the client
         # still admits engines from 0.12.1 on.
