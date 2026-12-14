@@ -2873,10 +2873,12 @@ class YantrikDBMemoryProvider(MemoryProvider):
         counted; a block computed for another query is never served.
         """
         if self._cron_skipped or self._client is None:
+            self._count_auto_recall("cron_skipped" if self._cron_skipped else "no_client")
             return ""
         key = session_id or self._session_id or ""
         self._close_skill_window(key)
         if not query or not query.strip():
+            self._count_auto_recall("empty_query")
             return ""
         block = self._recall_for_turn(query)
         if not block:
