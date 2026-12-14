@@ -6228,6 +6228,11 @@ class YantrikDBMemoryProvider(MemoryProvider):
                 else:
                     continue  # noch offen — kein Record, keine Behauptung
                 text = f"Proaktiver Vorschlag «{title}» (Art: {kind}): {verdict}. {reason}."
+                try:
+                    text, _ = self._scrub(text)
+                except ScrubError as e:
+                    self._note_scrub_error("heartbeat.text", e)
+                    continue
 
                 # Steht der Record schon da? Schreibfrei geprueft.
                 try:
@@ -6534,7 +6539,7 @@ class YantrikDBMemoryProvider(MemoryProvider):
             return ""
         try:
             resp = self._client.recall(
-                query, namespace=self._namespace, top_k=8,
+                query, namespace=self._namespace, top_k=40,
             )
             from .activation import select as _select
             block = _format_recall_block(
