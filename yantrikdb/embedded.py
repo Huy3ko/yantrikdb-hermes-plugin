@@ -423,6 +423,8 @@ class EmbeddedYantrikDBClient:
     ``handle_tool_call`` works against either backend without branching.
     """
 
+    supports_time_window = True
+
     def __init__(self, config: YantrikDBConfig) -> None:
         self.config = config
         # Skill namespace and revision locks are independent requirements.
@@ -830,6 +832,8 @@ class EmbeddedYantrikDBClient:
         query_embedding: list[float] | None = None,
         skip_reinforce: bool = False,
         include_consolidated: bool = False,
+        expand_entities: bool = False,
+        time_window: tuple[float, float] | None = None,
     ) -> dict[str, Any]:
         # Two read knobs the engine has had for a long time and the client never
         # exposed:
@@ -843,10 +847,14 @@ class EmbeddedYantrikDBClient:
         # `recall_as_of` takes neither switch. Refuse the combination instead of
         # silently returning a result that ignores what was asked for — the same
         # discipline the superseded/as_of pair already follows.
-        if as_of is not None and (skip_reinforce or include_consolidated):
+        if as_of is not None and (
+            include_superseded or skip_reinforce or include_consolidated
+            or expand_entities or time_window is not None
+        ):
             raise YantrikDBClientError(
-                "skip_reinforce/include_consolidated are not available with as_of: "
-                "the engine's historical recall takes neither switch"
+                "include_superseded/skip_reinforce/include_consolidated/"
+                "expand_entities/time_window are not available with as_of: the "
+                "engine's historical recall takes none of them"
             )
         if as_of is not None and query_embedding is not None:
             # The historical branch calls recall_as_of without an embedding, so a
@@ -865,6 +873,8 @@ class EmbeddedYantrikDBClient:
             extra["skip_reinforce"] = True
         if include_consolidated:
             extra["include_consolidated"] = True
+        if expand_entities:
+            extra["expand_entities"] = True
         try:
             if as_of is not None:
                 results = self._db.recall_as_of(
@@ -885,6 +895,7 @@ class EmbeddedYantrikDBClient:
                     domain=domain,
                     memory_type=memory_type,
                     include_superseded=bool(include_superseded),
+                    time_window=time_window,
                     **extra,
                 )
         except Exception as e:

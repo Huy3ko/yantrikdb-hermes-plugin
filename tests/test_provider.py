@@ -1055,16 +1055,23 @@ class TestSessionSwitch:
 
 class TestPrefetch:
     def test_prefetch_is_scoped_by_session_id(self, provider, mock_client):
-        mock_client.recall.return_value = {
-            "results": [{"text": "alpha memory", "score": 0.9}],
+        # #163: the memory block is recalled for the asking turn's own query, so a
+        # request queued for sess-a can no longer hand sess-b a block. What stays
+        # session-scoped is the queued request's window: sess-b must not close it.
+        mock_client.recall.side_effect = lambda query, **kw: {
+            "results": [{"text": f"{query} memory", "score": 0.9}],
         }
 
         provider.queue_prefetch("alpha", session_id="sess-a")
         _wait_for_thread(provider._prefetch_thread)
+        window = provider._prefetch_closed_request
 
-        assert provider.prefetch("alpha", session_id="sess-b") == ""
+        block_b = provider.prefetch("beta", session_id="sess-b")
+        assert "beta memory" in block_b and "alpha memory" not in block_b
+        assert provider._prefetch_closed_request == window
         block = provider.prefetch("alpha", session_id="sess-a")
         assert "alpha memory" in block
+        assert provider._prefetch_closed_request == provider._prefetch_generation
 
 
 class TestOnSessionEnd:
@@ -2697,6 +2704,7 @@ class TestWaveDTimeAwareRecall:
 
     def test_since_yesterday_filters_older(self, provider, mock_client):
         import time
+        mock_client.supports_time_window = False
         now = time.time()
         mock_client.recall.return_value = {
             "results": [
@@ -2714,6 +2722,7 @@ class TestWaveDTimeAwareRecall:
         assert "r-old" not in rids
 
     def test_until_iso_filters_newer(self, provider, mock_client):
+        mock_client.supports_time_window = False
         mock_client.recall.return_value = {
             "results": [
                 {"rid": "r-old", "text": "ancient", "score": 0.9,
@@ -2731,6 +2740,7 @@ class TestWaveDTimeAwareRecall:
 
     def test_duration_shorthand_7d(self, provider, mock_client):
         import time
+        mock_client.supports_time_window = False
         now = time.time()
         mock_client.recall.return_value = {
             "results": [

@@ -128,22 +128,21 @@ def test_prefetch_overfetches_before_filtering(provider_module):
     block = p.prefetch("q", session_id="s1")
 
     assert "canonical memory" in block, block
-    # The contract is "ask for enough that the filter cannot empty the block",
-    # not a magic number: five candidates can all be dropped and the canonical
-    # memory still has to be reachable behind them. The live tree asks 40.
-    assert client.calls[0]["top_k"] >= 10, client.calls
+    # #163: the block holds up to _AUTO_RECALL_MAX_ITEMS (was a literal 5), and the
+    # over-fetch is still twice that.
+    assert client.calls[0]["top_k"] == 2 * provider_module._AUTO_RECALL_MAX_ITEMS, client.calls
 
 
-def test_prefetch_fetches_five_when_candidates_are_admitted(provider_module):
-    """No over-fetch when nothing will be dropped: the width follows the filter."""
+def test_prefetch_fetches_the_block_size_when_candidates_are_admitted(provider_module):
+    """No over-fetch when nothing will be dropped: the width follows the filter.
+
+    #163: the recall now runs in prefetch() (queue_prefetch no longer recalls), and the
+    block size is _AUTO_RECALL_MAX_ITEMS rather than a literal 5.
+    """
     client = Recorder()
     p = _provider(provider_module, client)
     p._config.recall_includes_candidates = True
 
-    p.queue_prefetch("q", session_id="s1")
-    p._prefetch_thread.join(10)
+    p.prefetch("q", session_id="s1")
 
-    # Same contract from the other side: at least the requested width. The
-    # over-fetch is deliberate (one constant today, `fetch_k = 40`); pinning the
-    # exact figure here would make a configurable width look like a regression.
-    assert client.calls[0]["top_k"] >= 5, client.calls
+    assert client.calls[0]["top_k"] == provider_module._AUTO_RECALL_MAX_ITEMS, client.calls

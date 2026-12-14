@@ -270,6 +270,20 @@ class YantrikDBConfig:
     # middle into the substrate (see on_pre_compress). On by default; set
     # False to skip the write when gists keep merging into unrelated records.
     compression_gist: bool = True
+    # scrub_hex_mode (#160): how the secret scrubber treats 32+ character hex.
+    #
+    # Every automatic write (the user turn, extraction candidates, the
+    # conversation buffer, the compression gist, delegations, the MEMORY.md
+    # mirror, the automatic recall query) and the explicit write tools pass
+    # through ``yantrikdb.scrub`` first. There is deliberately NO setting that
+    # turns scrubbing off. This knob only decides long hex:
+    #
+    #   "cue" (default) — hex next to a hash cue (``commit``, ``sha256:``,
+    #       git operations) is kept; every other 32+ hex value is redacted.
+    #   "strict"        — all 32+ hex is redacted, commit SHAs included.
+    #
+    # An unrecognised value is read as "strict": a typo must not weaken it.
+    scrub_hex_mode: str = "cue"
     # tool_profile (v0.10.0): how many tools the model sees every turn.
     #
     #   "core" (default) — the 7 tools an agent actually reaches for. ~1.1k
@@ -374,8 +388,19 @@ class YantrikDBConfig:
     # A1 (recall auto-injection): Hermes already calls prefetch() per turn
     # and joins the result into context. v0.5 adds a min-score filter and a
     # token-budget cap so noisy/long results don't blow the prompt.
-    auto_recall_min_score: float = 0.4
-    auto_recall_token_budget: int = 600
+    #
+    # #163 defaults, chosen on LongMemEval-S through the provider hooks (150-question
+    # sweep, floors 0.25-0.40 x budgets 600/1200/2000 tokens): the block held every gold
+    # session on 55.0% of answerable questions at 0.4/600 and on 88.6% at 0.25/2000.
+    # A fixed floor does not separate answerable from unanswerable questions with the
+    # bundled embedder, so it only trims noise; 0.25 won at every budget. The block is
+    # capped at 10 memories, so 2000 is a ceiling (median block ~800 tokens).
+    auto_recall_min_score: float = 0.25
+    auto_recall_token_budget: int = 2000
+    # #163: prefetch() recalls for the CURRENT query, synchronously, and waits at
+    # most this long. On a miss the turn gets no memory block (never an older one).
+    # 0 or less turns the automatic memory block off.
+    auto_recall_deadline_ms: int = 250
     # A2 (skill auto-attach): queue_prefetch also runs skill_search; if any
     # skill matches the user message with similarity >= threshold, its body
     # surfaces in system_prompt_block(). The right procedure appears when
@@ -622,6 +647,7 @@ class YantrikDBConfig:
             compression_gist=_parse_bool(
                 _profile_env("YANTRIKDB_COMPRESSION_GIST"), default=True,
             ),
+            scrub_hex_mode=_parse_hex_mode(_profile_env("YANTRIKDB_SCRUB_HEX_MODE", "cue")),
             maintenance_cadence_turns=_parse_int(
                 _profile_env("YANTRIKDB_MAINTENANCE_CADENCE_TURNS"), 40,
             ),
@@ -673,10 +699,13 @@ class YantrikDBConfig:
                 _profile_env("YANTRIKDB_SURFACE_RECENT_SKILLS"), default=True,
             ),
             auto_recall_min_score=_parse_float(
-                _profile_env("YANTRIKDB_AUTO_RECALL_MIN_SCORE"), 0.4,
+                _profile_env("YANTRIKDB_AUTO_RECALL_MIN_SCORE"), 0.25,
             ),
             auto_recall_token_budget=_parse_int(
-                _profile_env("YANTRIKDB_AUTO_RECALL_TOKEN_BUDGET"), 600,
+                _profile_env("YANTRIKDB_AUTO_RECALL_TOKEN_BUDGET"), 2000,
+            ),
+            auto_recall_deadline_ms=_parse_int(
+                _profile_env("YANTRIKDB_AUTO_RECALL_DEADLINE_MS"), 250,
             ),
             auto_skill_attach=_parse_bool(
                 _profile_env("YANTRIKDB_AUTO_SKILL_ATTACH"), default=True,
@@ -838,7 +867,7 @@ class YantrikDBConfig:
             return cfg
         int_fields = {
             "top_k", "retry_total", "max_text_len", "embedding_dim",
-            "auto_recall_token_budget", "auto_skill_max_bodies",
+            "auto_recall_token_budget", "auto_recall_deadline_ms", "auto_skill_max_bodies",
             "pending_conflicts_max_surfaced",
         }
         float_fields = {
@@ -869,6 +898,8 @@ class YantrikDBConfig:
                 continue
             if key == "url" and isinstance(val, str):
                 setattr(cfg, key, val.rstrip("/"))
+            elif key == "scrub_hex_mode":
+                setattr(cfg, key, _parse_hex_mode(val))
             elif key in int_fields:
                 setattr(cfg, key, _parse_int(val, getattr(cfg, key)))
             elif key in float_fields:
@@ -893,6 +924,26 @@ class YantrikDBConfig:
                 else:
                     setattr(cfg, key, val)
         return cfg
+
+
+_SCRUB_HEX_MODES = ("cue", "strict")
+
+
+def _parse_hex_mode(raw: Any) -> str:
+    """``cue`` or ``strict``; empty means the default ``cue``, anything else ``strict``.
+
+    An unknown mode would make every scrub raise and every write fail closed, and
+    silently falling back to the weaker default would undo what the operator
+    asked for. The stricter reading keeps both: writes continue, nothing that
+    "strict" would redact survives. The fallback is logged.
+    """
+    s = str(raw if raw is not None else "").strip().lower()
+    if not s:
+        return "cue"
+    if s in _SCRUB_HEX_MODES:
+        return s
+    logger.warning("YantrikDB scrub_hex_mode %r is not 'cue' or 'strict'; using 'strict'", raw)
+    return "strict"
 
 
 def _parse_int(raw: Any, default: int) -> int:
@@ -1070,6 +1121,8 @@ class YantrikDBClient:
       with the operation and latency, so operators can correlate slow or
       failing calls in the Hermes log stream.
     """
+
+    supports_time_window = False
 
     def __init__(self, config: YantrikDBConfig, session: Session | None = None):
         self.config = config
@@ -1256,6 +1309,7 @@ class YantrikDBClient:
         as_of: float | str | None = None,
         skip_reinforce: bool = False,
         include_consolidated: bool = False,
+        expand_entities: bool = False,
     ) -> dict[str, Any]:
         # Historical recall is an embedded-only capability: the HTTP backend
         # neither filters superseded predecessors nor resolves a past instant.
@@ -1284,6 +1338,14 @@ class YantrikDBClient:
         # so a plain recall keeps its exact request shape.
         if include_consolidated:
             body["include_consolidated"] = True
+        # The HTTP gateway defaults `expand_entities` to true (RFC 009), while
+        # the embedded binding defaults it to false. Sending only `true` means
+        # the flag can enable expansion over HTTP but cannot disable it; sending
+        # `false` by default would change existing HTTP recall behavior. That is
+        # a maintainer decision, so this client keeps the current contract and
+        # the tool description names the per-backend default.
+        if expand_entities:
+            body["expand_entities"] = True
         if memory_type:
             body["memory_type"] = memory_type
         if domain:

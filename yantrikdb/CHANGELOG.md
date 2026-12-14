@@ -3,7 +3,90 @@
 All notable changes to the YantrikDB Hermes memory plugin.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); semantic versioning. Distributed standalone per Hermes maintainer guidance (PR #9989 closed 2026-05-13).
 
-## [Unreleased] — lifecycle request identity and serialised maintenance
+## [Unreleased] — lifecycle request identity, serialised maintenance, turn recall
+
+### Added — #160: secrets are scrubbed before every write
+
+- **Every path that writes text runs `yantrikdb.scrub` first**, in the fixed
+  order scrub → clip → embed → store. Tokens, keys, private key blocks, URL
+  credentials, auth headers and secret-named assignments become typed
+  placeholders such as `[REDACTED:github_token]`. Automatic paths: the
+  `sync_turn` user write, extraction (scrubbed before extracting, because the
+  URL and email patterns copy text verbatim), the conversation buffer (both
+  roles), the `on_pre_compress` gist and its recall query, `on_delegation`,
+  the `on_memory_write` mirror, the automatic recall query in `prefetch()`,
+  and gap-task titles. The two recall queries count because the engine keeps
+  recall queries in its knowledge-gap demand log: before this change every
+  user message was stored there verbatim, even with `sync_user_messages` off.
+  Explicit tools: `yantrikdb_remember` (and its shared-brain mirror),
+  `correct` (`new_text`, `reason`), `resolve_conflict` (`new_text`,
+  `resolution_note`), `tasks` add (`title`), `skill_define` (`body`) and the
+  `recall` query, which also feeds `recall_feedback`. Left as given:
+  identifiers and enums (rids, skill ids, `applies_to`, statuses), `relate`
+  entity names, `metadata` dicts, and operator settings.
+- **Always on, fails closed.** There is no setting that turns it off (#168).
+  If the scrubber raises, nothing is written and `yantrikdb_stats`
+  `write_outcomes` counts `<path>|failed|scrub-error`; a write tool returns an
+  error. Messages and logs never include the text.
+- **`yantrikdb_remember` reports `redacted`**: how many values were replaced,
+  as a count. `correct` and `resolve_conflict` report it too.
+- **`scrub_hex_mode`** (`YANTRIKDB_SCRUB_HEX_MODE`, default `cue`): `cue`
+  keeps 32+ hex next to a hash cue (`commit`, `sha256:`, git operations) and
+  redacts the rest; `strict` redacts all of it. An unknown value reads as
+  `strict`.
+- Where a path clips (the 200-character gist fields, the 2000-character
+  compression query, `delegation_max_len`), the scrubber reads 4 KB past the
+  clip point first, so a secret straddling it is redacted whole.
+- **Canary gate on the real hooks.** `tests/test_scrub_canary.py` plants 20
+  synthetic secrets through each hook into an embedded store in a temp
+  `HERMES_HOME`, and a separate `python -I` process scans the raw bytes of
+  every file there (store, WAL, sidecars). With scrubbing: zero hits on all
+  nine hooks. With the scrubber replaced by the identity: all 20 found on
+  each, so the gate is not vacuous.
+- Cost, on every unique LongMemEval-S turn: 0.042 ms mean per user message
+  (p95 0.065 ms, 248 characters mean) and 0.19 ms per assistant message (p95
+  0.35 ms, 1.7 KB mean), about 0.3 ms per turn across its four scrubs. All of
+  it runs on the write thread except the automatic recall query, which is
+  scrubbed on the recall worker inside the 250 ms deadline. LongMemEval-S, all
+  500 questions through the hooks, against `main` run alongside: retrieval
+  unchanged (any@1 86.6 vs 86.4, all@10 94.3 vs 94.0, 1 discordant question
+  each, McNemar p = 1.0); turn-1 block on the 485 questions both arms served
+  within the deadline: every gold session 91.2% vs 91.0%, any 97.4% vs 97.4%;
+  automatic recall median 31.4 vs 30.5 ms; ingest +0.08 s per question
+  (median, about 1.4%). 15 of 93,930 unique user turns and 30 of 95,590
+  assistant turns contain something the scrubber redacts.
+- Known gap, unchanged: records written before this release are not
+  rewritten, and `correct()` keeps the previous text in `record_revisions`.
+
+### Changed — #163: the automatic memory block is recalled for the current turn
+
+- **`prefetch()` recalls for the message it is serving**, synchronously, under
+  `auto_recall_deadline_ms` (default 250; `YANTRIKDB_AUTO_RECALL_DEADLINE_MS`;
+  0 turns the block off). It used to serve a block that `queue_prefetch()`
+  computed for the previous turn, so turn 1 of every session got nothing
+  (500 of 500 LongMemEval-S questions through the hooks) and later turns got
+  evidence picked for a different question. A miss returns no block, never an
+  older one, and is counted in `yantrikdb_stats.auto_recall`. The recall runs
+  on one bounded worker: engine calls cannot be cancelled, so while one is
+  still running from an earlier miss, the turn gets no block instead of a
+  second thread. `queue_prefetch()` keeps the skill and conflict polling.
+  Visible change: each turn now waits for its recall, at most 250 ms. On
+  LongMemEval-S haystacks (about 500 turns each) it took 22.6 ms median and
+  76 ms p95 with six harness processes sharing the machine (4 of 500 turns
+  missed the deadline), and 18 ms / 63 ms in one process.
+- Turn-1 block on all 500 LongMemEval-S questions: non-empty 0% -> 99.2%;
+  holds every gold session on 90.9% of answerable questions (any gold: 96.8%).
+- **Defaults: `auto_recall_min_score` 0.4 -> 0.25, `auto_recall_token_budget`
+  600 -> 2000, up to 10 memories per block (was 5).** Chosen on a 150-question
+  LongMemEval-S sweep through the hooks: the turn-1 block held every gold
+  session on 55.0% of answerable questions at the old values and on 88.6% at
+  the new ones. A fixed floor does not separate answerable from unanswerable
+  questions with the bundled embedder, so it only trims noise. The budget is
+  a ceiling: the median block is about 800 tokens.
+- **Dates and roles.** Each line of the block starts with the record's date
+  (`YYYY-MM-DD`, UTC) and, when stored, its role: `- [2023-05-20, user] ...`.
+  `yantrikdb_recall` results gain `created_at_iso` (ISO-8601 UTC) and `role`;
+  `created_at` stays the epoch float.
 
 ### Fixed — #122
 
