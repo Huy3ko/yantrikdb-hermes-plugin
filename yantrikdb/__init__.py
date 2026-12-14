@@ -2872,15 +2872,16 @@ class YantrikDBMemoryProvider(MemoryProvider):
         a recall still running from an earlier miss, an error) returns ``""`` and is
         counted; a block computed for another query is never served.
         """
-        if self._cron_skipped or self._client is None:
-            self._count_auto_recall("cron_skipped" if self._cron_skipped else "no_client")
-            return ""
         key = session_id or self._session_id or ""
+        if self._cron_skipped or self._client is None:
+            self._note_auto_recall("cron_skipped" if self._cron_skipped else "no_client",
+                                   session_key=key)
+            return ""
         self._close_skill_window(key)
         if not query or not query.strip():
-            self._count_auto_recall("empty_query")
+            self._note_auto_recall("empty_query", session_key=key)
             return ""
-        block = self._recall_for_turn(query)
+        block = self._recall_for_turn(query, session_key=key)
         if not block:
             return ""
         # Hermes injects this into the CURRENT TURN'S `role: user` message, so
@@ -2930,18 +2931,44 @@ class YantrikDBMemoryProvider(MemoryProvider):
         with self._auto_recall_lock:
             self._auto_recall_counts[outcome] = self._auto_recall_counts.get(outcome, 0) + 1
 
-    def _recall_for_turn(self, query: str) -> str:
+    def _note_auto_recall(self, outcome: str, *, waited_ms: float | None = None,
+                          block_chars: int = 0, session_key: str = "", count: bool = True) -> None:
+        """Zählt einen Ausgang und schreibt eine INFO-Zeile je Ausgang.
+
+        `outcome` ist der konkrete Rückgabegrund (served, empty, missed_deadline,
+        missed_busy, missed_breaker_open, failed, discarded_session_changed,
+        cron_skipped, no_client, empty_query, late_discarded). Ein Aufruf, der die
+        Deadline verpasst, erzeugt zwei Zeilen: missed_deadline im Aufrufer und
+        late_discarded, sobald der Worker später fertig wird. Wartezeit und
+        Blockgröße stehen daneben, damit ein leerer Block ohne persistente
+        Zählerarchitektur erklärbar ist.
+        """
+        if count:
+            self._count_auto_recall(outcome)
+        waited = "n/a" if waited_ms is None else f"{waited_ms:.0f}"
+        logger.info(
+            "YantrikDB auto-recall outcome=%s waited_ms=%s block_chars=%d session=%s",
+            outcome, waited, block_chars, session_key or self._session_id or "-",
+        )
+
+    def _recall_for_turn(self, query: str, *, session_key: str = "") -> str:
         """Run one auto-recall on the bounded worker and wait at most the deadline.
 
         The result travels in a box that only this call reads, so a late result has
         nowhere to go: it is discarded, never served to a later turn or query.
         """
+        t0 = time.perf_counter()
+
+        def _elapsed_ms() -> float:
+            return (time.perf_counter() - t0) * 1000.0
+
         cfg = self._config
         deadline_ms = cfg.auto_recall_deadline_ms if cfg is not None else 250
         if deadline_ms <= 0:
+            self._note_auto_recall("disabled", waited_ms=0.0, session_key=session_key, count=False)
             return ""  # operator turned the automatic block off
         if self._breaker_open():
-            self._count_auto_recall("missed_breaker_open")
+            self._note_auto_recall("missed_breaker_open", waited_ms=_elapsed_ms(), session_key=session_key)
             return ""
         box: dict[str, Any] = {
             "query": query, "block": "", "done": threading.Event(),
@@ -2965,10 +2992,10 @@ class YantrikDBMemoryProvider(MemoryProvider):
                     worker.start()
                 except RuntimeError:  # interpreter cannot start a thread (shutdown, limits)
                     self._auto_recall_inflight = False
-                    self._auto_recall_counts["failed"] = self._auto_recall_counts.get("failed", 0) + 1
+                    self._note_auto_recall("failed", waited_ms=_elapsed_ms(), session_key=session_key)
                     return ""
         if busy:
-            self._count_auto_recall("missed_busy")
+            self._note_auto_recall("missed_busy", waited_ms=_elapsed_ms(), session_key=session_key)
             return ""
         box["done"].wait(deadline_ms / 1000.0)
         with box["lock"]:
@@ -2978,18 +3005,20 @@ class YantrikDBMemoryProvider(MemoryProvider):
             else:
                 late = False
         if late:
-            self._count_auto_recall("missed_deadline")
+            self._note_auto_recall("missed_deadline", waited_ms=_elapsed_ms(), session_key=session_key)
             logger.debug("YantrikDB auto-recall missed its %d ms deadline", deadline_ms)
             return ""
         if box.get("error"):
-            self._count_auto_recall("failed")
+            self._note_auto_recall("failed", waited_ms=_elapsed_ms(), session_key=session_key)
             return ""
         if session_gen != self._session_generation or self._shutting_down:
             # The session moved (or teardown began) while we waited.
-            self._count_auto_recall("discarded_session_changed")
+            self._note_auto_recall("discarded_session_changed", waited_ms=_elapsed_ms(), session_key=session_key)
             return ""
         block = box["block"] if box["query"] == query else ""
-        self._count_auto_recall("served" if block else "empty")
+        self._note_auto_recall("served" if block else "empty",
+                               waited_ms=_elapsed_ms(), block_chars=len(block),
+                               session_key=session_key)
         return block
 
     def _auto_recall_run(self, box: dict[str, Any]) -> None:
@@ -3026,7 +3055,7 @@ class YantrikDBMemoryProvider(MemoryProvider):
             box["done"].set()
             late = box["abandoned"]
         if late:
-            self._count_auto_recall("late_discarded")
+            self._note_auto_recall("late_discarded", waited_ms=elapsed_ms, block_chars=len(block))
 
     def _build_recall_block(self, query: str) -> str:
         """Recall, filter by floor and candidate policy, format, cap at the budget."""
@@ -3205,8 +3234,19 @@ class YantrikDBMemoryProvider(MemoryProvider):
         # Reine Prozess-/Systembenachrichtigungen sind keine User-Aussage.
         # Klassifiziert wird vor jeder anderen Entscheidung; die Nachricht
         # bleibt erhalten, aber als Betriebsereignis.
-        from .runtime_noise import classify_runtime
+        from .runtime_noise import classify_origin, classify_runtime
         runtime = classify_runtime(text)
+        # Herkunft schlägt Textmarker: HeartBeat-Pulse und andere
+        # Plugin-Injektionen tragen keinen Runtime-Marker im Text, aber der
+        # Gateway stempelt ihre Herkunft an die User-Zeile des Transkripts
+        # (platform_message_id = ["plugin", <id>, …] bzw. display_kind).
+        if not runtime.get("runtime") and messages:
+            for _msg in reversed(messages):
+                if isinstance(_msg, dict) and _msg.get("role") == "user":
+                    _origin = classify_origin(_msg, text=text)
+                    if _origin.get("runtime"):
+                        runtime = _origin
+                    break
 
         # Durable per-message identity, when the host passes the transcript slice. Hermes
         # mints these (uuid4, payload-independent) and forwards them to providers that

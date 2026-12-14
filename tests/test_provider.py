@@ -1033,6 +1033,47 @@ class TestSyncTurn:
         _wait_for_thread(provider._sync_thread)
         mock_client.remember.assert_not_called()
 
+    def test_plugin_injected_turn_is_runtime_by_origin(self, provider, mock_client):
+        # HeartBeat-Pulse: der Text trägt keinen Runtime-Marker, aber der Gateway
+        # stempelt plugin=heartbeat2 in platform_message_id der User-Zeile.
+        prov = json.dumps(
+            ["plugin", "heartbeat2", "agent:main:telegram:dm:694901743", "f" * 32],
+            separators=(",", ":"),
+        )
+        content = "⟦pulse o:x⟧ [HeartBeat 2.0 · wake]"
+        msg = {"role": "user", "content": content,
+               "platform_message_id": prov, "display_kind": "internal_notification"}
+        provider.sync_turn(content, "antwort", session_id="sess-1", messages=[msg])
+        _wait_for_thread(provider._sync_thread)
+        mock_client.remember.assert_called_once()
+        call = mock_client.remember.call_args
+        assert call.kwargs["domain"] == "runtime"
+        assert call.kwargs["importance"] == 0.05
+        assert call.kwargs["metadata"]["runtime_event"] is True
+        assert call.kwargs["metadata"]["runtime_marker"] == "origin:plugin:heartbeat2"
+
+    def test_internal_notification_display_kind_is_runtime_by_origin(self, provider, mock_client):
+        content = "Eine interne Host-Mitteilung"
+        msg = {"role": "user", "content": content,
+               "display_kind": "internal_notification", "platform_message_id": "130378"}
+        provider.sync_turn(content, "antwort", session_id="sess-1", messages=[msg])
+        _wait_for_thread(provider._sync_thread)
+        mock_client.remember.assert_called_once()
+        call = mock_client.remember.call_args
+        assert call.kwargs["domain"] == "runtime"
+        assert call.kwargs["metadata"]["runtime_marker"] == "origin:internal_notification"
+
+    def test_human_turn_stays_normal(self, provider, mock_client):
+        content = "Normale Nachricht von Hugo"
+        msg = {"role": "user", "content": content, "platform_message_id": "130378",
+               "display_metadata": {"gateway_input_owner": "owner-1"}}
+        provider.sync_turn(content, "antwort", session_id="sess-1", messages=[msg])
+        _wait_for_thread(provider._sync_thread)
+        mock_client.remember.assert_called_once()
+        call = mock_client.remember.call_args
+        assert call.kwargs.get("domain") != "runtime"
+        assert call.kwargs["metadata"]["role"] == "user"
+
 
 # ---------------------------------------------------------------------------
 # Optional hooks

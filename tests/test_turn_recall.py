@@ -232,3 +232,37 @@ def test_deadline_config_env_json_and_schema(provider_module, client_module, mon
     entry = schema["auto_recall_deadline_ms"]
     assert entry["default"] == "250"
     assert entry["env_var"] == "YANTRIKDB_AUTO_RECALL_DEADLINE_MS"
+
+
+def test_auto_recall_emits_one_outcome_line_with_reason(make, caplog):
+    """Turn-bezogene Telemetrie: genau eine INFO-Zeile mit dem Outcome-Namen."""
+    import logging
+    p, c = make(auto_recall_deadline_ms=50)
+    gate = c.close_gate("qSlow")
+    with caplog.at_level(logging.INFO):
+        assert p.prefetch("qSlow", session_id="S1") == ""
+    lines = [r.getMessage() for r in caplog.records if "auto-recall outcome=" in r.getMessage()]
+    assert len(lines) == 1
+    assert "outcome=missed_deadline" in lines[0]
+    assert "waited_ms=" in lines[0]
+    assert "session=S1" in lines[0]          # prefetch-Parameter, nicht self._session_id
+    with caplog.at_level(logging.INFO):
+        gate.set()
+        _wait_idle(p)
+    lines = [r.getMessage() for r in caplog.records if "auto-recall outcome=" in r.getMessage()]
+    assert any("outcome=late_discarded" in x for x in lines)
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        assert p.prefetch("qNext", session_id="S1")
+    lines = [r.getMessage() for r in caplog.records if "auto-recall outcome=" in r.getMessage()]
+    assert any("outcome=served" in x and "block_chars=" in x for x in lines)
+
+
+def test_zero_deadline_logs_disabled_and_does_not_count(make, caplog):
+    import logging
+    p, c = make(auto_recall_deadline_ms=0)
+    with caplog.at_level(logging.INFO):
+        assert p.prefetch("anything", session_id="S1") == ""
+    lines = [r.getMessage() for r in caplog.records if "auto-recall outcome=" in r.getMessage()]
+    assert len(lines) == 1 and "outcome=disabled" in lines[0]
+    assert p._auto_recall_snapshot()["outcomes"] == {}
