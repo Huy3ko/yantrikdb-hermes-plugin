@@ -64,7 +64,9 @@ class TestRuntimeDependencies:
     # pip_dependencies and pyproject.toml's [project] dependencies), so it is
     # no longer an optional extra; only sentence-transformers (which pulls
     # PyTorch) remains optional. See issue #92.
-    @pytest.mark.parametrize("extra", ["optional:sentence-transformers"])
+    @pytest.mark.parametrize(
+        "extra", ["optional:sentence-transformers", "optional:rerank"],
+    )
     def test_optional_feature_extras_are_bounded_too(self, extra):
         """Extras install into the user's environment exactly like runtime deps
         do — a broken embedder loader is not less broken for being optional."""
@@ -78,12 +80,10 @@ class TestRuntimeDependencies:
                     if s.startswith("yantrikdb"))
         from packaging.requirements import Requirement
         admitted = Requirement(spec).specifier
-        # Ceiling of the upstream line we merged onto (plugin 0.34.0), and the
-        # release this suite was run against.
-        assert admitted.contains("0.28.0")
-        assert not admitted.contains("0.29.0")
-        # 0.24.0 is inside the upstream range now; the deployment pin, not this
-        # file, is what keeps an old wheel out of production.
+        # Exact deployment pin (ADR-0146 C2) on the release this suite was run
+        # against: 0.29.0, and nothing above it.
+        assert admitted.contains("0.29.0")
+        assert not admitted.contains("0.30.0")
 
 
 class TestManifestsAgreeWithPyproject:

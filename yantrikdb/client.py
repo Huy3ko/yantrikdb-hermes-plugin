@@ -284,6 +284,26 @@ class YantrikDBConfig:
     #
     # An unrecognised value is read as "strict": a typo must not weaken it.
     scrub_hex_mode: str = "cue"
+    # capture (#161): how much of each conversation is kept automatically.
+    #
+    #   "off"          — nothing is captured from turns.
+    #   "user" (default) — the user turn goes to the main store, exactly as
+    #       before the ledger existed. The ledger is never opened.
+    #   "conversation" — every user and assistant message goes to the LEDGER,
+    #       a separate store file (``ledger_path``); the main store stops
+    #       collecting raw user turns. Tool results are skipped (counted).
+    #   "full"         — as "conversation", plus the scrubbed, clipped tool
+    #       output.
+    #
+    # Embedded mode only for now: in HTTP mode anything above "user" logs one
+    # warning and behaves as "user". An unknown value reads as "user".
+    capture: str = "user"
+    # Per-role character limits for ledger records. Over the limit a record
+    # keeps its head (60%) and tail (40%) around a marker with the original
+    # length. Scrubbing runs on the whole text before the clip.
+    capture_limits: str = "user:25000,assistant:12000,tool:4000"
+    # Ledger store file; empty = ``yantrikdb-ledger.db`` beside the main store.
+    ledger_path: str = ""
     # tool_profile (v0.10.0): how many tools the model sees every turn.
     #
     #   "core" (default) — the 7 tools an agent actually reaches for. ~1.1k
@@ -449,6 +469,30 @@ class YantrikDBConfig:
     # doesn't outrank canonical memories. Users who want to see candidates
     # opt in (per-call recall arg also overrides this).
     recall_includes_candidates: bool = False
+
+    # Cross-encoder rerank for the explicit recall tool (yantrikdb_recall).
+    #
+    # The engine (0.26.0+) reorders its top `rerank_pool` candidates with an
+    # attached cross-encoder (yantrikdb/reranker.py: ms-marco-MiniLM-L6-v2,
+    # int8 ONNX). On LongMemEval-S that lifts any@1 from 86.8 to 92.8 for
+    # about 0.4 s per call on a 16-core desktop. Only the tool reranks: the
+    # automatic per-turn recall (prefetch, 250 ms deadline) never does.
+    #
+    # On by default. Needs the optional [rerank] extra and a one-time model
+    # download from the Hugging Face Hub; without either, the tool returns
+    # plain recall marked `reranked: false` (logged once). Embedded mode
+    # only: yantrikdb-server's /v1/recall has no rerank field, so over HTTP
+    # nothing is sent and results are `reranked: false`.
+    recall_rerank: bool = True
+    # Tokens per (query, record) pair; a longer record is scored by its head.
+    # 256, not 128: 128 tied on LongMemEval (short single-turn records) but
+    # lost on a copy of a real store (14 losses / 4 wins, p = 0.031), on
+    # records of ~700-1,900 characters. Lower it to trade quality for speed.
+    rerank_max_tokens: int = 256
+    # Candidates the cross-encoder scores. The engine reads this through
+    # YANTRIKDB_RERANK_POOL once per process, so the first engine opened in a
+    # process fixes it for every store in that process.
+    rerank_pool: int = 50
 
     # v0.5.0+ Wave E — cross-agent shared brain (OPT-IN, default off).
     #
@@ -648,6 +692,11 @@ class YantrikDBConfig:
                 _profile_env("YANTRIKDB_COMPRESSION_GIST"), default=True,
             ),
             scrub_hex_mode=_parse_hex_mode(_profile_env("YANTRIKDB_SCRUB_HEX_MODE", "cue")),
+            capture=_parse_capture(_profile_env("YANTRIKDB_CAPTURE", "user")),
+            capture_limits=_profile_env(
+                "YANTRIKDB_CAPTURE_LIMITS", "user:25000,assistant:12000,tool:4000",
+            ),
+            ledger_path=_profile_env("YANTRIKDB_LEDGER_PATH", ""),
             maintenance_cadence_turns=_parse_int(
                 _profile_env("YANTRIKDB_MAINTENANCE_CADENCE_TURNS"), 40,
             ),
@@ -757,6 +806,13 @@ class YantrikDBConfig:
                 n.strip() for n in
                 _profile_env("YANTRIKDB_EXTRA_RECALL_NAMESPACES").split(",")
                 if n.strip()),
+            recall_rerank=_parse_bool(
+                _profile_env("YANTRIKDB_RECALL_RERANK"), default=True,
+            ),
+            rerank_max_tokens=_parse_int(
+                _profile_env("YANTRIKDB_RERANK_MAX_TOKENS"), 256,
+            ),
+            rerank_pool=_parse_int(_profile_env("YANTRIKDB_RERANK_POOL"), 50),
             shared_brain_namespace=_profile_env(
                 "YANTRIKDB_SHARED_BRAIN_NAMESPACE", "",
             ).strip(),
@@ -900,6 +956,10 @@ class YantrikDBConfig:
                 setattr(cfg, key, val.rstrip("/"))
             elif key == "scrub_hex_mode":
                 setattr(cfg, key, _parse_hex_mode(val))
+            elif key == "capture":
+                setattr(cfg, key, _parse_capture(val))
+            elif key == "capture_limits" and isinstance(val, dict):
+                setattr(cfg, key, ",".join(f"{k}:{v}" for k, v in val.items()))
             elif key in int_fields:
                 setattr(cfg, key, _parse_int(val, getattr(cfg, key)))
             elif key in float_fields:
@@ -944,6 +1004,19 @@ def _parse_hex_mode(raw: Any) -> str:
         return s
     logger.warning("YantrikDB scrub_hex_mode %r is not 'cue' or 'strict'; using 'strict'", raw)
     return "strict"
+
+
+def _parse_capture(raw: Any) -> str:
+    """off | user | conversation | full; empty or unknown reads as ``user`` (today's behaviour)."""
+    s = str(raw if raw is not None else "").strip().lower()
+    if not s:
+        return "user"
+    if s in ("off", "user", "conversation", "full"):
+        return s
+    logger.warning(
+        "YantrikDB capture %r is not off/user/conversation/full; using 'user'", raw,
+    )
+    return "user"
 
 
 def _parse_int(raw: Any, default: int) -> int:
@@ -1123,6 +1196,9 @@ class YantrikDBClient:
     """
 
     supports_time_window = False
+    # yantrikdb-server's RecallRequest has no rerank field (its rerank stage is
+    # an identity seam), so the provider never asks this backend to rerank.
+    supports_rerank = False
 
     def __init__(self, config: YantrikDBConfig, session: Session | None = None):
         self.config = config

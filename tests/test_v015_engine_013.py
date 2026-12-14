@@ -103,12 +103,10 @@ class TestEngineCeiling:
         """The local deployment pins the independently verified engine wheel."""
         from packaging.requirements import Requirement
         spec = Requirement(_engine_spec(repo_root)).specifier
-        # The repository admits the upstream range (0.34.0: <0.29.0); the one
-        # wheel this deployment actually verified is recorded here, so a later
-        # widening cannot silently claim untested ground. 0.28.0 was verified by
-        # running this suite against the release wheel (deselect: the three
-        # engine-ceiling tests that encode the deployment policy itself).
-        assert spec.contains("0.28.0")
+        # The repository carries the exact deployment pin (ADR-0146 C2), so
+        # only the verified wheel is admitted here. 0.29.0 was verified by
+        # running this suite against the release wheel.
+        assert spec.contains("0.29.0")
         # The repo now carries the upstream admitted range (>=0.12.1), so an old
         # release like 0.13.0 IS admitted here. The one-wheel guarantee this
         # deployment relies on is no longer a property of the manifest: it is the
@@ -137,11 +135,11 @@ class TestEngineCeiling:
         new major; the bound moves, it never disappears."""
         from packaging.requirements import Requirement
         spec = Requirement(_engine_spec(repo_root)).specifier
-        assert spec.contains("0.28.0")
-        # `<0.29.0` admits the whole 0.28.x line by design; the ceiling is what
-        # must hold, not a single patch release.
-        assert spec.contains("0.28.1")
-        assert not spec.contains("0.29.0")
+        # Exact deployment pin (ADR-0146 C2): one verified release, bounded on
+        # both sides by the pin itself.
+        assert spec.contains("0.29.0")
+        assert not spec.contains("0.28.0")
+        assert not spec.contains("0.30.0")
         text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
         for line in text.splitlines():
             s = line.strip()

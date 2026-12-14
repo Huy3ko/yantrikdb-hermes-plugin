@@ -65,6 +65,28 @@ The recall tool caps ``top_k`` at 50 records (the raw harness used
          [--question-timeout SECONDS]
          [--sweep-floors F,F --sweep-budgets B,B --sweep-items N,N]
 
+Ledger lane (#161): with ``--config capture=conversation`` (or ``full``) the provider
+keeps every message in its ledger store. The row then also carries ``ledger_ranked``:
+sessions ranked from ``recall(domain="turn")`` on the ledger store (``--ledger-top-k``
+records, default 200 like the raw harness; ``skip_reinforce``), the ledger's record
+count and per-turn ingest cost (``turn_ms_*``: ``sync_turn`` plus the join of its write
+thread). ``--replay N`` replays every session N more times through ``sync_turn`` and
+``on_session_end`` after ingest and records how many ledger records that added
+(``replay_new_records``, expected 0). Score the ledger lane with
+``metrics.py --ranked ledger_ranked`` / ``paired.py --b-col ledger_ranked``.
+
+Evidence packs (#166): ``--pack-modes hits,mixed,sessions --pack-budgets 8000,33000``
+asks the recall tool for a pack (``context`` / ``budget_chars``) once per mode and
+budget after ingest, and scores **evidence coverage**: a pack covers a question when
+every turn the dataset labels as evidence (``has_answer``, in the answer sessions) is
+in the pack text in full (whitespace-normalised substring). No reader. The row gains
+``pack``: ``{"<mode>@<budget>": {all, n_ev, n_in, chars, sessions, evidence_turns}}``;
+score with ``metrics.py --packs``.
+
+Messages carry the host's ``timestamp`` (session date + message index); the plugin
+reads it only for ledger records (``created_at``), so at ``capture=user`` it changes
+nothing.
+
 Output rows carry the raw harness's fields (qid, type, ranked, gold, n_sessions,
 ingest_s, recall_ms) plus prefetch_nonempty / prefetch_ranked and diagnostics. The
 file is appended to and resumable: qids already present are skipped. Score with
@@ -324,10 +346,63 @@ def _sweep(
     return out
 
 
+def _norm(text: str) -> str:
+    return " ".join((text or "").split())
+
+
+def evidence_turns(entry: dict[str, Any]) -> list[str]:
+    """Normalised text of every ``has_answer`` turn in the answer sessions."""
+    out: list[str] = []
+    gold = set(entry.get("answer_session_ids") or [])
+    for sid, sess in zip(entry["haystack_session_ids"], entry["haystack_sessions"], strict=True):
+        if sid not in gold:
+            continue
+        for msg in sess:
+            if msg.get("has_answer") and _norm(msg.get("content") or ""):
+                out.append(_norm(msg["content"]))
+    return out
+
+
+def pack_coverage(pack_text: str, evidence: list[str]) -> dict[str, Any]:
+    """How many evidence turns are in the pack in full; ``all`` when every one is."""
+    text = _norm(pack_text)
+    n_in = sum(1 for ev in evidence if ev in text)
+    return {"all": bool(evidence) and n_in == len(evidence), "n_ev": len(evidence), "n_in": n_in}
+
+
+def _packs(
+    prov: Any, q: str, modes: list[str], budgets: list[int], evidence: list[str],
+) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for mode in modes:
+        for budget in budgets:
+            tp = time.perf_counter()
+            resp = json.loads(prov.handle_tool_call(
+                "yantrikdb_recall", {"query": q, "context": mode, "budget_chars": budget}))
+            ms = (time.perf_counter() - tp) * 1000
+            if not resp.get("ok", True) or "pack" not in resp:
+                raise RuntimeError(f"pack recall failed: {resp}")
+            out[f"{mode}@{budget}"] = {
+                **pack_coverage(resp["pack"], evidence),
+                "chars": resp["chars"],
+                "sessions": len(resp.get("sessions") or []),
+                "evidence_turns": (resp.get("sections") or {}).get("evidence", 0),
+                "ms": round(ms, 1),
+            }
+    return out
+
+
+def _ledger_count(prov: Any) -> int:
+    led = prov._ledger
+    return int(led.client.stats(namespace=led.namespace).get("active_memories", 0))
+
+
 def run_question(
     plugin: Any, entry: dict[str, Any], *, config: dict[str, Any],
     backdate: bool, top_k: int,
     sweep: dict[str, list[Any]] | None = None, sweep_deadline_ms: int = 10000,
+    ledger_top_k: int = 200, replay: int = 0,
+    pack_modes: list[str] | None = None, pack_budgets: list[int] | None = None,
 ) -> dict[str, Any]:
     home = Path(tempfile.mkdtemp(prefix="lme_plug_"))
     _CURRENT_HOME[0] = home
@@ -350,6 +425,8 @@ def run_question(
 
     user_turns = 0
     stored: list[tuple[str, str]] = []  # (stored text, session id) for block mapping
+    turn_ms: list[float] = []
+    transcripts: list[tuple[str, list[dict[str, Any]]]] = []
     for j, (sid, date, sess) in enumerate(
         zip(sids, entry["haystack_dates"], entry["haystack_sessions"], strict=True),
     ):
@@ -360,24 +437,44 @@ def run_question(
         for turn, (idx, user, asst) in enumerate(exchanges(sess), start=1):
             prov.on_turn_start(turn, user)
             _join(prov._maintenance_thread)
-            messages.append({"role": "user", "content": user, "message_uid": f"{sid}:{idx}"})
+            messages.append({"role": "user", "content": user, "message_uid": f"{sid}:{idx}",
+                             "timestamp": base_ts + idx})
             if asst:
                 messages.append(
-                    {"role": "assistant", "content": asst, "message_uid": f"{sid}:{idx}a"},
+                    {"role": "assistant", "content": asst, "message_uid": f"{sid}:{idx}a",
+                     "timestamp": base_ts + idx + 1},
                 )
             if shim is not None:
                 shim.created_at = base_ts + idx
+            tt = time.perf_counter()
             prov.sync_turn(user, asst, session_id=sid, messages=list(messages))
             _join(prov._sync_thread)
+            turn_ms.append((time.perf_counter() - tt) * 1000)
             if user.strip():
                 user_turns += 1
                 stored.append((user.strip(), sid))
         prov.on_session_end(messages)
         _join(prov._maintenance_thread)
+        transcripts.append((sid, messages))
     persisted = sum(
         n for key, n in prov._write_outcomes.items() if key.startswith("sync.user|persisted")
     )
     t1 = time.time()
+
+    ledger_row: dict[str, Any] = {}
+    if getattr(prov, "_ledger", None) is not None:
+        before = _ledger_count(prov)
+        for _ in range(replay):
+            for sid, msgs in transcripts:
+                prov.on_session_switch(sid, reset=True)
+                prov.sync_turn("", "", session_id=sid, messages=list(msgs))
+                _join(prov._sync_thread)
+                prov.on_session_end(msgs)
+                _join(prov._maintenance_thread)
+        ledger_row = {"ledger_records": before}
+        if replay:
+            ledger_row["replay_rounds"] = replay
+            ledger_row["replay_new_records"] = _ledger_count(prov) - before
 
     q = entry["question"]
     qsid = f"lme-question-{entry['question_id']}"
@@ -412,12 +509,30 @@ def run_question(
                 seen.add(sid)
                 ranked.append(sid)
 
+    if ledger_row:
+        tl = time.perf_counter()
+        lhits = prov._ledger.recall(q, top_k=ledger_top_k, skip_reinforce=True).get("results") or []
+        ledger_row["ledger_recall_ms"] = round((time.perf_counter() - tl) * 1000, 1)
+        lranked: list[str] = []
+        for hit in lhits:
+            lsid = (hit.get("metadata") or {}).get("session_id")
+            if lsid and lsid not in lranked:
+                lranked.append(lsid)
+        ledger_row["ledger_ranked"] = lranked
+        ledger_row["ledger_hits"] = len(lhits)
+
+    packs = (
+        _packs(prov, q, pack_modes, pack_budgets, evidence_turns(entry))
+        if pack_modes and pack_budgets else None
+    )
+
     # What the automatic block would hold had the host queued it for this turn.
     prov.queue_prefetch(q, session_id=qsid)
     _join(prov._prefetch_thread)
     warm = prov.prefetch(q, session_id=qsid)
     prefetch_ranked_rid = _block_sessions_by_rid(prov, block, block_rows)
 
+    prov_cfg = prov._config
     prov.shutdown()
     del prov, shim, tap
     reset = getattr(sys.modules.get(f"{plugin.__name__}.embedded"), "reset_engine_cache", None)
@@ -443,6 +558,8 @@ def run_question(
         "prefetch_warm_nonempty": bool(warm.strip()),
         "prefetch_warm_ranked": _block_sessions(warm, stored),
         "n_hits": len(resp.get("results") or []),
+        # Whether the recall tool's cross-encoder ran (recall_rerank; None before it existed).
+        "reranked": resp.get("reranked"),
         "top_hit_created_at": ((resp.get("results") or [{}])[0]).get("created_at"),
         "n_ranked": len(ranked),
         "merged_hits": merged,
@@ -451,7 +568,14 @@ def run_question(
         "user_turns": user_turns,
         "sync_persisted": persisted,
         "timestamps": "backdated" if backdate else "live",
+        "capture": getattr(prov_cfg, "capture", "user"),
+        "turns_synced": len(turn_ms),
+        "turn_ms_median": round(sorted(turn_ms)[len(turn_ms) // 2], 2) if turn_ms else None,
+        "turn_ms_p95": round(sorted(turn_ms)[int(len(turn_ms) * 0.95)], 2) if turn_ms else None,
+        "turn_ms_mean": round(sum(turn_ms) / len(turn_ms), 2) if turn_ms else None,
+        **ledger_row,
         **({"sweep": swept} if swept is not None else {}),
+        **({"pack": packs} if packs is not None else {}),
     }
 
 
@@ -491,6 +615,14 @@ def main(argv: list[str] | None = None) -> int:
                     help="comma list of _AUTO_RECALL_MAX_ITEMS values to sweep")
     ap.add_argument("--sweep-deadline-ms", type=int, default=10000,
                     help="auto_recall_deadline_ms during the sweep (content, not latency)")
+    ap.add_argument("--ledger-top-k", type=int, default=200,
+                    help="records recalled from the ledger lane (capture=conversation/full)")
+    ap.add_argument("--pack-modes", default="",
+                    help="comma list of evidence-pack modes (hits,mixed,sessions) to score")
+    ap.add_argument("--pack-budgets", default="",
+                    help="comma list of pack budgets in characters (e.g. 8000,33000)")
+    ap.add_argument("--replay", type=int, default=0,
+                    help="replay every session N more times after ingest; counts new ledger records")
     args = ap.parse_args(argv)
     if not 0 <= args.shard < args.n_shards:
         raise SystemExit("--shard must be in [0, --n-shards)")
@@ -531,7 +663,10 @@ def main(argv: list[str] | None = None) -> int:
                 faulthandler.dump_traceback_later(args.question_timeout, exit=True)
             row = run_question(plugin, entry, config=config, backdate=args.backdate,
                                top_k=args.top_k, sweep=sweep,
-                               sweep_deadline_ms=args.sweep_deadline_ms)
+                               sweep_deadline_ms=args.sweep_deadline_ms,
+                               ledger_top_k=args.ledger_top_k, replay=args.replay,
+                               pack_modes=[m.strip() for m in args.pack_modes.split(",") if m.strip()],
+                               pack_budgets=[int(b) for b in args.pack_budgets.split(",") if b.strip()])
             faulthandler.cancel_dump_traceback_later()
             fh.write(json.dumps(row) + "\n")
             fh.flush()
