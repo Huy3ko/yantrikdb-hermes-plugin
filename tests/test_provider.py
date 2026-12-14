@@ -326,9 +326,13 @@ class TestToolSchemas:
         monkeypatch.setenv("YANTRIKDB_TOOL_PROFILE", "full")
         full = len(json.dumps(
             provider_module.YantrikDBMemoryProvider().get_tool_schemas()))
-        # The local fork's recall schema adds the two opt-in fields
-        # `namespace` (heritage) and `include_suppressed`; keep the ratio guard
-        # at the measured 1.77x.
+        # Local fork delta: the recall schema gains two opt-in fields —
+        # `namespace` (heritage allowlist) and `include_suppressed`
+        # (activation-class filter) — 430 bytes of core schema text.
+        # Measured in this tree: core 12477 B, full 22172 B -> 1.777x (upstream
+        # v0.35.0 without the delta: 12047 / 21742 B -> 1.804x). The guard
+        # stays on the core-vs-full ratio: 1.7x still demands core be ~43 %
+        # smaller than full, and a new non-core tool does not move it.
         assert core < full / 1.7, f"core={core}B full={full}B — profile lost its value"
 
     def test_dropped_tools_still_dispatch(self, provider):
