@@ -16,8 +16,9 @@ verified = 2026-12-14
 # ~/.hermes/scripts/engine_pin_guard.py as its enforcement. A divergence between
 # the two is a rollout state, not a bug: it says "verified, not yet deployed".
 # When they diverge, this file must say so explicitly:
-# Not yet rolled out at the time this file was written: the plugin merge is
-# verified against 0.29.0; the deployment pin still names 0.28.0 until the
-# helper-first rollout completes. Flip to `deployed = yes` after the restart
-# proof (.so in /proc/<pid>/maps, dist-info 0.29.0, schema 56, recall ok).
-deployed = no
+# Rolled out 2026-12-14 21:47:48: Helper first (inactive/on-demand), then Vela.
+# Vela proof (vela/ops/post-0290-verify.txt): pid 2751992, mapped .so sha
+# 996833a21e1a65dd (= this wheel), dist-info 0.29.0, store schema 56,
+# 124545 records, memory provider registered/active, yantrikdb_recall tool
+# returns `reranked: false` (YANTRIKDB_RECALL_RERANK=false in .env).
+deployed = yes
