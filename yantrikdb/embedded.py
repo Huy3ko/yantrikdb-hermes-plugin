@@ -1164,9 +1164,13 @@ class EmbeddedYantrikDBClient:
         raw = self._db.form_lesson_beliefs()
         return json.loads(raw) if isinstance(raw, str) else raw
 
-    def observe_batch(self, events: list[dict[str, Any]]) -> int:
+    def observe_batch(
+        self, events: list[dict[str, Any]], namespace: str | None = None
+    ) -> int:
         """Feed observed events (list of SystemEvent dicts) into the observer."""
-        return int(self._db.observe_batch(json.dumps(events)))
+        if namespace is None:
+            return int(self._db.observe_batch(events))
+        return int(self._db.observe_batch(events, namespace=namespace))
 
     def think(
         self,

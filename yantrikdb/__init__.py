@@ -6818,30 +6818,25 @@ class YantrikDBMemoryProvider(MemoryProvider):
             stats: dict[str, Any] = {}
             ok = True
             try:
-                # Native cognitive cycle where the backend supports it; a
-                # capability probe, not exception-swallowing: an AttributeError
-                # raised inside a present implementation must reach the handler.
-                if hasattr(self._client, "run_maintenance_cycle"):
-                    stats = self._client.run_maintenance_cycle(
-                        run_think=True,
-                        burn_down_conflicts=False,
-                        prune_triggers=False,
-                        recalibrate_importance=False,
-                        backfill_entities=False,
-                        auto_relate=False,
-                        form_beliefs=True,
-                        form_lesson_beliefs=True,
-                        dry_run=False,
-                    )
-                    if not isinstance(stats, dict):
-                        stats = self._client.think(
-                            run_pattern_mining=False,
-                            run_personality=False,
-                        )
-                else:
-                    stats = self._client.think(
-                        run_pattern_mining=False,
-                        run_personality=False,
+                # Plain think() on the released engines. run_maintenance_cycle
+                # looks like a drop-in but is not: it runs think with
+                # ThinkConfig::default() (run_personality: true) and has no knob
+                # to keep the plugin's run_personality=False, and a failed pass
+                # lands in report.errors instead of raising. Until the engine
+                # exposes that (plugin#117 / engine#358), the provider must not
+                # drive the cycle — switching would silently turn personality on.
+                stats = self._client.think(
+                    run_pattern_mining=False,
+                    run_personality=False,
+                )
+                # A cycle report carries per-pass failures in `errors`; never
+                # count a non-empty list as a completed pass. Only a real list
+                # counts — a test double or another result shape has no errors.
+                cycle_errors = stats.get("errors") if isinstance(stats, dict) else None
+                if isinstance(cycle_errors, (list, tuple)) and cycle_errors:
+                    raise YantrikDBError(
+                        "maintenance reported errors: "
+                        + "; ".join(map(str, cycle_errors))[:500]
                     )
                 logger.info(
                     "YantrikDB %s think: consolidated=%s conflicts=%s duration_ms=%s",
