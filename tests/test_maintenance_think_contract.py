@@ -82,3 +82,14 @@ def test_observe_batch_sends_a_list_not_json(provider_module, plugin):
     events = [{"timestamp": 1.0, "data": {"k": "v"}}]
     client.observe_batch(events, namespace="ns")
     db.observe_batch.assert_called_once_with(events, namespace="ns")
+
+
+def test_unexpected_exception_still_settles_failed(provider_module, monkeypatch, tmp_path):
+    class BoomClient(_Client):
+        def think(self, **kwargs):
+            raise TypeError("unexpected shape")
+
+    p = _provider(provider_module, BoomClient(), monkeypatch, tmp_path)
+    assert p._run_maintenance(reason="test") is False
+    assert p._maintenance_state == "failed"
+    assert p._maintenance_failures == 1

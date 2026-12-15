@@ -6887,9 +6887,15 @@ class YantrikDBMemoryProvider(MemoryProvider):
                 self._record_maintenance_failure(reason, transient_error, 1)
                 ok = False
             except YantrikDBError as permanent:
-                # Permanent (rejected request, auth, not found): a retry cannot help and
+                # Permanent (request rejected, auth, not found): a retry cannot help and
                 # the pass may have run partially — do not repeat it by itself.
                 self._record_maintenance_failure(reason, permanent, 1)
+                ok = False
+            except Exception as unexpected:  # noqa: BLE001 — never leave state "running"
+                # A programming error or an unmapped backend exception must also
+                # end the pass visibly: otherwise `_maintenance_state` would stay
+                # "running" and `settle("failed")` would never be reached.
+                self._record_maintenance_failure(reason, unexpected, 1)
                 ok = False
 
             if ok and not self._maintenance_shutdown:
