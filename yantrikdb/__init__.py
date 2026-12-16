@@ -2982,6 +2982,19 @@ class YantrikDBMemoryProvider(MemoryProvider):
             raise RuntimeError("YantrikDB client not initialized")
         return self._client
 
+    def _shared_base_recall_allowed(self) -> bool:
+        """Whether this owner may recall the shared base namespaces.
+
+        ``shared_base_owner_ids`` narrows the base fallbacks (derived base,
+        pre-workspace base) to the listed canonical owner ids. Empty (the
+        default) keeps the previous behaviour: every owner gets them.
+        """
+        allowed = tuple(getattr(self._config, "shared_base_owner_ids", ()) or ())
+        if not allowed:
+            return True
+        owner_id = str((self._scope_metadata or {}).get("owner_id") or "")
+        return owner_id in allowed
+
     def _should_recall_base_namespace(self) -> bool:
         return bool(
             self._config
@@ -2989,6 +3002,7 @@ class YantrikDBMemoryProvider(MemoryProvider):
             and self._config.include_base_namespace_recall
             and self._base_namespace
             and self._namespace != self._base_namespace
+            and self._shared_base_recall_allowed()
         )
 
     def _legacy_actor_namespaces(self) -> list[str]:
@@ -3075,13 +3089,15 @@ class YantrikDBMemoryProvider(MemoryProvider):
         current base, so it must be a decision rather than an inherited
         default. It does not touch writes and does not merge foreign owner
         shards — only the plain base and the owner's own pre-workspace shard.
+        ``shared_base_owner_ids`` narrows the plain base to the listed
+        canonical owners; the owner's own per-actor shard stays included.
         """
         if not (self._config and self._config.include_pre_workspace_recall):
             return []
         base = (self._config.namespace or "").strip()
         if not base:
             return []
-        out: list[str] = [base]
+        out: list[str] = [base] if self._shared_base_recall_allowed() else []
         for actor in self._scope_metadata.get("owner_actors") or []:
             out.append(f"{base}:owner:{_safe_namespace_part(str(actor))}")
         return [n for n in out if n and n != self._namespace]

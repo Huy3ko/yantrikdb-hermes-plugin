@@ -386,6 +386,13 @@ class YantrikDBConfig:
     include_pre_workspace_recall: bool = False
     identity_map_path: str = ""
     identity_map_json: str = ""
+    # When set, only these canonical owner ids may recall the shared base
+    # namespaces (derived base, pre-workspace base and its per-actor shards)
+    # while include_base_namespace_recall / include_pre_workspace_recall are
+    # on. Empty (default) keeps the previous behaviour: every owner gets the
+    # base fallbacks. Needed once one shared base is meant for a single
+    # canonical person instead of every owner of the profile.
+    shared_base_owner_ids: tuple[str, ...] = ()
     # v0.3.0+ skills surface — opt-in. Disabled by default so adding the
     # plugin to an existing Hermes install doesn't change the tool schema
     # the model sees. Users enable explicitly when they want the agentic
@@ -884,6 +891,10 @@ class YantrikDBConfig:
             ),
             identity_map_path=_profile_env("YANTRIKDB_IDENTITY_MAP_PATH", ""),
             identity_map_json=_profile_env("YANTRIKDB_IDENTITY_MAP_JSON", ""),
+            shared_base_owner_ids=tuple(
+                n.strip() for n in
+                _profile_env("YANTRIKDB_SHARED_BASE_OWNER_IDS").split(",")
+                if n.strip()),
             namespace=_profile_env("YANTRIKDB_NAMESPACE", DEFAULT_NAMESPACE),
             top_k=_parse_int(_profile_env("YANTRIKDB_TOP_K"), DEFAULT_TOP_K),
             connect_timeout=_parse_float(

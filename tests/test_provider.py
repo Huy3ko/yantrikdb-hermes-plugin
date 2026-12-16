@@ -224,6 +224,55 @@ class TestInitialize:
         assert p._scope_metadata["actor_id"] == "telegram:123456789"
         assert p._scope_metadata["channel"] == "telegram"
 
+    def test_shared_base_owner_ids_gates_base_and_pre_workspace_recall(
+        self, provider_module, mock_client, monkeypatch,
+    ):
+        """Once shared_base_owner_ids lists an owner, only that owner may
+        recall the shared base; every other owner keeps its own shard only."""
+        monkeypatch.setenv("YANTRIKDB_MODE", "http")
+        monkeypatch.setenv("YANTRIKDB_TOKEN", "ydb_test")
+        monkeypatch.setenv("YANTRIKDB_OWNER_SCOPING", "true")
+        monkeypatch.setenv("YANTRIKDB_INCLUDE_PRE_WORKSPACE_RECALL", "true")
+        monkeypatch.setenv("YANTRIKDB_SHARED_BASE_OWNER_IDS", "owner:primary-user")
+        monkeypatch.setenv(
+            "YANTRIKDB_IDENTITY_MAP_JSON",
+            json.dumps({"owners": {"owner:primary-user": {"actors": ["telegram:actor-b"]}}}),
+        )
+
+        allowed = provider_module.YantrikDBMemoryProvider()
+        with patch.object(provider_module, "make_backend", return_value=mock_client):
+            allowed.initialize(
+                "sess", agent_workspace="workspace", agent_identity="coder",
+                platform="telegram", user_id="actor-b",
+            )
+        assert allowed._scope_metadata["owner_id"] == "owner:primary-user"
+        assert allowed._should_recall_base_namespace() is True
+        assert allowed._pre_workspace_namespaces()[0] == allowed._config.namespace
+
+        denied = provider_module.YantrikDBMemoryProvider()
+        with patch.object(provider_module, "make_backend", return_value=mock_client):
+            denied.initialize(
+                "sess2", agent_workspace="workspace", agent_identity="coder",
+                platform="telegram", user_id="someone-else",
+            )
+        assert denied._scope_metadata["owner_id"] == "telegram:someone-else"
+        assert denied._should_recall_base_namespace() is False
+        assert denied._pre_workspace_namespaces() == []
+
+    def test_shared_base_owner_ids_empty_keeps_previous_behaviour(
+        self, provider_module, mock_client, monkeypatch,
+    ):
+        monkeypatch.setenv("YANTRIKDB_MODE", "http")
+        monkeypatch.setenv("YANTRIKDB_TOKEN", "ydb_test")
+        monkeypatch.setenv("YANTRIKDB_OWNER_SCOPING", "true")
+        p = provider_module.YantrikDBMemoryProvider()
+        with patch.object(provider_module, "make_backend", return_value=mock_client):
+            p.initialize(
+                "sess", agent_workspace="workspace", agent_identity="coder",
+                platform="telegram", user_id="987654321",
+            )
+        assert p._should_recall_base_namespace() is True
+
 
 # ---------------------------------------------------------------------------
 # Tool schemas
