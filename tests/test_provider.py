@@ -2059,7 +2059,8 @@ class TestRecallScoreBreakdown:
     / recency / importance / graph_proximity / valence_multiplier components
     AND a `contributions` sub-dict that sums to the final `score`. v0.4.17
     plumbs this through unchanged so the agent can see why a result ranked
-    where it did. Pre-v0.4.17 the plugin silently dropped it.
+    where it did. Pre-v0.4.17 the plugin silently dropped it. Since 0.37.0 it
+    is returned only with `explain: true` (about 336 characters a hit).
     """
 
     def test_scores_passthrough(self, provider, mock_client):
@@ -2085,7 +2086,7 @@ class TestRecallScoreBreakdown:
                 "why_retrieved": ["high similarity"],
             }],
         }
-        out = provider.handle_tool_call("yantrikdb_recall", {"query": "x"})
+        out = provider.handle_tool_call("yantrikdb_recall", {"query": "x", "explain": True})
         result = json.loads(out)["results"][0]
         assert "scores" in result, "scores must survive plugin compaction"
         assert result["scores"]["similarity"] == 0.78
@@ -2099,10 +2100,30 @@ class TestRecallScoreBreakdown:
         mock_client.recall.return_value = {
             "results": [{"rid": "r1", "text": "fact", "score": 0.9}],
         }
-        out = provider.handle_tool_call("yantrikdb_recall", {"query": "x"})
+        out = provider.handle_tool_call("yantrikdb_recall", {"query": "x", "explain": True})
         result = json.loads(out)["results"][0]
         assert "scores" in result
         assert result["scores"] is None
+
+    @pytest.mark.parametrize("explain", [None, False, "false", "no", 0, ""])
+    def test_scores_left_out_by_default(self, provider, mock_client, explain):
+        mock_client.recall.return_value = {
+            "results": [{"rid": "r1", "text": "fact", "score": 0.9,
+                         "scores": {"similarity": 0.78}}],
+        }
+        args = {"query": "x"} if explain is None else {"query": "x", "explain": explain}
+        result = json.loads(provider.handle_tool_call("yantrikdb_recall", args))["results"][0]
+        assert "scores" not in result
+        assert result["score"] == 0.9            # the final score stays
+
+    @pytest.mark.parametrize("explain", [True, "true", "True", 1, "yes"])
+    def test_explain_spellings(self, provider, mock_client, explain):
+        mock_client.recall.return_value = {
+            "results": [{"rid": "r1", "text": "fact", "score": 0.9,
+                         "scores": {"similarity": 0.78}}],
+        }
+        out = provider.handle_tool_call("yantrikdb_recall", {"query": "x", "explain": explain})
+        assert json.loads(out)["results"][0]["scores"] == {"similarity": 0.78}
 
 
 # ---------------------------------------------------------------------------
@@ -3508,3 +3529,55 @@ class TestEngineWithoutGetMemory:
         assert p._failure_count == 0
         assert not p._breaker_open()
         p.shutdown()
+
+
+class TestAutomaticWritesCarryProvenance:
+    """Every automatic write declares an engine source; none lands as 'user'."""
+
+    def test_pre_compress_gist_is_system_inference(self, provider, mock_client):
+        messages = [
+            {"role": "user", "content": "investigate the deploy outage"},
+            {"role": "assistant", "content": "started kubectl logs..."},
+            {"role": "user", "content": "and the ingress?"},
+            {"role": "assistant", "content": "nginx returned 502, looking"},
+            {"role": "user", "content": "what's the fix?"},
+            {"role": "assistant", "content": "rolled back the upstream config"},
+        ] + [{"role": "user", "content": f"tail{i}"} for i in range(6)]
+        provider.on_pre_compress(messages)
+        gists = [
+            c for c in mock_client.remember.call_args_list
+            if (c.kwargs.get("metadata") or {}).get("pre_compression") is True
+        ]
+        assert len(gists) == 1
+        kw = gists[0].kwargs
+        assert kw["source"] == "system"
+        assert kw["author"] == "system"
+        assert kw["mechanism"] == "compression_summary"
+        assert kw["basis"] == "inference"
+
+    def test_memory_md_mirror_is_system_assistant(self, provider, mock_client):
+        provider.on_memory_write("add", "memory", "The build host is kestrel-7")
+        for _ in range(20):
+            if mock_client.remember.called:
+                break
+            time.sleep(0.05)
+        kw = mock_client.remember.call_args.kwargs
+        assert kw["source"] == "system"
+        assert kw["author"] == "assistant"
+        assert kw["mechanism"] == "hermes_memory_md"
+        assert kw["basis"] == "asserted"
+
+    def test_shared_brain_mirror_is_system_assistant(self, provider, mock_client):
+        provider._config.shared_brain_namespace = "yantrikdb:shared:household"
+        provider._config.agent_name = "coding-agent"
+        provider.handle_tool_call(
+            "yantrikdb_remember", {"text": "Pranab prefers tabs"},
+        )
+        shared_call = next(
+            c for c in mock_client.remember.call_args_list
+            if c.kwargs["namespace"] == "yantrikdb:shared:household"
+        )
+        kw = shared_call.kwargs
+        assert kw["source"] == "system"
+        assert kw["author"] == "assistant"
+        assert kw["basis"] == "asserted"

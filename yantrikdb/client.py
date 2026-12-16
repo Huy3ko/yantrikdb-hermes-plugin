@@ -279,7 +279,10 @@ class YantrikDBConfig:
     # turns scrubbing off. This knob only decides long hex:
     #
     #   "cue" (default) — hex next to a hash cue (``commit``, ``sha256:``,
-    #       git operations) is kept; every other 32+ hex value is redacted.
+    #       git operations), or a 40/64-hex commit id in git context (``PR #12``,
+    #       ``branch``, ``tag``, ``release`` earlier on its line; no assignment
+    #       label right before it, no secret or handling word near it; 0.37.0)
+    #       is kept; every other 32+ hex value is redacted.
     #   "strict"        — all 32+ hex is redacted, commit SHAs included.
     #
     # An unrecognised value is read as "strict": a typo must not weaken it.
@@ -289,9 +292,10 @@ class YantrikDBConfig:
     #   "off"          — nothing is captured from turns.
     #   "user" (default) — the user turn goes to the main store, exactly as
     #       before the ledger existed. The ledger is never opened.
-    #   "conversation" — every user and assistant message goes to the LEDGER,
-    #       a separate store file (``ledger_path``); the main store stops
-    #       collecting raw user turns. Tool results are skipped (counted).
+    #   "conversation" — every user and assistant message also goes to the
+    #       LEDGER, a separate store file (``ledger_path``); the main store
+    #       still gets the user turn, as at "user" (0.35.1). Tool results are
+    #       skipped (counted).
     #   "full"         — as "conversation", plus the scrubbed, clipped tool
     #       output.
     #
@@ -491,15 +495,26 @@ class YantrikDBConfig:
     # only: yantrikdb-server's /v1/recall has no rerank field, so over HTTP
     # nothing is sent and results are `reranked: false`.
     recall_rerank: bool = True
-    # Tokens per (query, record) pair; a longer record is scored by its head.
-    # 256, not 128: 128 tied on LongMemEval (short single-turn records) but
-    # lost on a copy of a real store (14 losses / 4 wins, p = 0.031), on
-    # records of ~700-1,900 characters. Lower it to trade quality for speed.
-    rerank_max_tokens: int = 256
+    # Tokens per (query, record) pair the full cross-encoder reads. A longer
+    # record keeps its first 32 tokens plus the window that best matches the
+    # query (`rerank_window`). Head-only truncation at 128 lost to 256 on a
+    # copy of a real store (14 losses / 4 wins, p = 0.031: the answers sat
+    # past the first 128 tokens); with the window, 128 matched 256 there
+    # (8 wins / 5 losses) and on LongMemEval-S, at about half the cost.
+    rerank_max_tokens: int = 128
+    # Query-aware window for records longer than the cap; false = head only.
+    rerank_window: bool = True
     # Candidates the cross-encoder scores. The engine reads this through
     # YANTRIKDB_RERANK_POOL once per process, so the first engine opened in a
     # process fixes it for every store in that process.
     rerank_pool: int = 50
+    # Prescreen: a 2-layer cross-encoder (ms-marco-TinyBERT-L2-v2) reads every
+    # candidate and the full model reads only its best `rerank_keep`; the rest
+    # follow below them. 0 turns the prescreen off (the full model reads the
+    # whole pool, as before). 8 kept LongMemEval-S and the real-store holdout
+    # within a point of the full pass at about a third of the cost; see
+    # reranker.py.
+    rerank_keep: int = 8
 
     # v0.5.0+ Wave E — cross-agent shared brain (OPT-IN, default off).
     #
@@ -817,9 +832,13 @@ class YantrikDBConfig:
                 _profile_env("YANTRIKDB_RECALL_RERANK"), default=True,
             ),
             rerank_max_tokens=_parse_int(
-                _profile_env("YANTRIKDB_RERANK_MAX_TOKENS"), 256,
+                _profile_env("YANTRIKDB_RERANK_MAX_TOKENS"), 128,
+            ),
+            rerank_window=_parse_bool(
+                _profile_env("YANTRIKDB_RERANK_WINDOW"), default=True,
             ),
             rerank_pool=_parse_int(_profile_env("YANTRIKDB_RERANK_POOL"), 50),
+            rerank_keep=_parse_int(_profile_env("YANTRIKDB_RERANK_KEEP"), 8),
             shared_brain_namespace=_profile_env(
                 "YANTRIKDB_SHARED_BRAIN_NAMESPACE", "",
             ).strip(),
@@ -1314,6 +1333,10 @@ class YantrikDBClient:
         metadata: dict[str, Any] | None = None,
         idempotency_key: str | None = None,
         supersedes_rid: str | None = None,
+        source: str | None = None,
+        author: str | None = None,
+        mechanism: str | None = None,
+        basis: str = "asserted",
     ) -> dict[str, Any]:
         # Same provenance cut as the embedded backend (DD-01, 2026-11-21): the
         # field pair is what a reader needs to tell "said" from "verified", and
@@ -1321,8 +1344,12 @@ class YantrikDBClient:
         # values win; a payload that is not a dict is left alone.
         if metadata is None or isinstance(metadata, dict):
             metadata = dict(metadata or {})
+            if author is not None:
+                metadata["author"] = author
+            if mechanism is not None:
+                metadata["source"] = mechanism
             metadata.setdefault("temporal_kind", "observation")
-            metadata.setdefault("confidence_basis", "asserted")
+            metadata.setdefault("confidence_basis", basis)
         # Correction chains are an embedded-only capability: the HTTP backend
         # has no endpoint for link creation. Refuse loudly instead of letting
         # the kwarg fall into a TypeError at the first tool call.
@@ -1355,6 +1382,8 @@ class YantrikDBClient:
             body["metadata"] = metadata
         if idempotency_key:
             body["idempotency_key"] = idempotency_key
+        if source is not None:
+            body["source"] = source
         # Server returns 200 {stored:false, idempotency_conflict:true, rid} on
         # a same-key/divergent-text conflict (byte-identical to embedded), so
         # the response flows through unchanged; a same-key/same-text hit

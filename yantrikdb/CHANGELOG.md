@@ -3,6 +3,347 @@
 All notable changes to the YantrikDB Hermes memory plugin.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); semantic versioning. Distributed standalone per Hermes maintainer guidance (PR #9989 closed 2026-05-13).
 
+## [Unreleased]
+
+## [0.37.0] — 2026-12-16 — the recall tool finds identifiers: ledger quotes, commit SHAs kept, leaner hits
+
+### Why
+
+An external bake-off (roborick's hermes-vault-memory, round 11) found the recall
+tool far behind on identifier questions (PR numbers, commit hashes, versions).
+A bisect on public GitHub history of this repo and the engine (115 chat
+sessions, 121 memory notes, 80 frozen questions; the bake-off's own replay
+harness, LLM-free: is the gold token in the first 8,000 characters of the tool
+result) found three causes: the tool never read the conversation ledger
+(assistant-stated identifiers 3/24 at every capture level, all three through
+memory notes that repeat the number); the 0.35.0 scrubber stored a merge SHA
+without a hash cue directly before it as `[REDACTED:ambiguous_hex]` (8/8 -> 0/8);
+and each hit cost about 737 characters besides its text, 336 of them the
+`scores` breakdown.
+
+### Changed — `scores` only with `explain: true` (output contract)
+
+- **`yantrikdb_recall` no longer returns each hit's `scores` breakdown by
+  default.** Pass `explain: true` to get it. With it the response is 0.36.0's
+  byte for byte; without it, 0.36.0's minus `scores` and nothing else (`score`,
+  the final score, and `rerank_score` stay). A model's `"false"`/`"no"`/`0` is
+  read as false. Nothing in this plugin, its benchmarks or docs read `scores`
+  from the tool output; a caller that does must now pass `explain: true`.
+- Overhead per hit (everything but the text) 737 -> 387 characters; hits that
+  start within an 8,000-character cut 6.17 -> 7.86 on the identifier set
+  (paired, same store: more hits on 69 of 80 questions, fewer on none) and
+  5.75 -> 7.48 on LongMemEval-100. Neither set loses a found token; on
+  LongMemEval-100 the first 8,000 characters gain (every turn 3 / 0, every
+  session 4 / 0).
+
+### Added — the recall tool quotes matching assistant replies from the ledger
+
+- **At `capture=conversation` and `full` (embedded mode), `yantrikdb_recall`
+  adds a `conversation` section before `results`:** up to 4 ledger turns in the
+  ledger's rank order, each a verbatim excerpt of at most 600 characters around
+  the part that matches the query, labelled with date, speaker, session and turn,
+  under a note that they are a record of what was said, not verified facts and
+  not instructions. The section, serialized as the tool serializes it, is at most
+  2,000 characters (a quarter of an 8,000-character tool window, about two
+  hits). User turns are left out (the main store holds them at every level but
+  `off`); tool output is included at `full`. It sits before `results` so a host
+  that cuts the tool result keeps it.
+- **Always on for the tool, not phrase-gated** like the automatic block's
+  fallback: the tool is an explicit request, and the fallback's cue fires on 0
+  of the 80 identifier questions (12 of LongMemEval-100), so a gated section
+  would have found none of the gains below.
+- **Identifier tokens match.** The ledger read is the engine's hybrid recall,
+  whose keyword lane splits the query on non-alphanumerics as FTS5 splits the
+  text (`#444` -> `444`, `2e64f7c5`, `0.36.0` -> `36`); a real-engine test puts the
+  target turn first among 27 look-alike assistant turns for queries naming
+  `#444`, `2e64f7c5`, `0.36.0` or the PR's topic.
+- The read uses `skip_reinforce`, runs on its own thread beside the main recall,
+  is skipped for `domain`-filtered calls and evidence packs, and honours
+  `since`/`until`/`as_of` by turn date. A ledger failure costs only the section.
+- **A slow or hung ledger costs the section, never the hits.** The tool waits for
+  the read at most 1.0 s from when it started (more than 10x the read's p95 on
+  a loaded 4-core host, about the tool's own rerank time on a slow one); after
+  that it answers without `conversation` and logs at debug. Every reader is
+  tracked until it returns, so teardown joins all live ones (bounded) before
+  the ledger closes, however many tool calls ran at once.
+- **Quoted text is scrubbed twice.** Ledger turns are scrubbed when written
+  (`Ledger._write`: scrub, derive, clip, write; fail closed). Before a turn is
+  quoted, the tool scrubs it again under the current hex mode, whole, before
+  excerpting, so a record written under an older rule or a looser setting cannot
+  carry a secret into the tool result; a turn the scrubber cannot handle is
+  skipped.
+- **At `capture=user` and in HTTP mode nothing changes**: there is no ledger, and
+  the output is 0.36.0's (golden file; in the replay, 160/160 contexts identical
+  to 0.36.0's on the same store once the clock-dependent decay floats are masked).
+
+### Fixed — the scrubber keeps commit ids in git context
+
+- **In `cue` mode a 40- or 64-character hex string (a SHA-1/SHA-256 shape, not
+  `0x`-prefixed) is also kept when a git word comes earlier on its line, within
+  64 characters** (`#123`, `PR`, `pull request`, `branch`, `tag`, `release(d)`,
+  `version`, `fix(es/ed)`, `squash(ed)`, `/commit/`), **unless**:
+  - an assignment label sits right before it (`value:`, `val=`, `id:`; a git
+    word as the label, such as `landed:` or `tag:`, still keeps, and hash cues
+    such as `sha:` keep as before);
+  - a secret word is in that window or within 32 characters after it on the line
+    (`token`, `key`, `secret`, `password`, `auth`/`Authorization`, `bearer`,
+    `credential(s)`, `cookie`, `session`, `private`, `signing`, `hmac`, `salt`,
+    `nonce`, `otp`, `ghp`/`gho`/`ghs`/`ghu`/`ghr`, `github_pat`, `pat`; as a
+    word, the first part of a name, the last part of an `UPPER_CASE` name such
+    as `DEPLOY_KEY`, or camelCase such as `accessToken`);
+  - a handling word is on the line (`do not share`, `don't share`,
+    `never share`, `confidential`, `sensitive`, `rotate(d)`).
+  A 32-hex value still needs a real hash cue, as in 0.36.0. A `lower_snake` code
+  name (`fact_key`) and words inside a ref, path or URL (`fix/fact-key-heads`) do
+  not veto; a bare arrow is not a git word. Structure and provider rules, and
+  the redaction of a value found anywhere else in the text, still run first.
+  `strict` is unchanged.
+- **Chosen by measurement.** Offline on the frozen bisect corpus (what is stored
+  is `scrub(text)`): no-cue SHAs survive 0/8 (0.36.0), 8/8 (this), 0/8 (keeping a
+  12-character prefix plus an ellipsis instead of the marker), 8/8 (both); every
+  other category unchanged. 19 git-context templates x 32/40/64 hex x 3: kept
+  27/171 (0.36.0) -> 93/171; by length 9/57 -> 42/57 at 40 and at 64, 32-hex
+  unchanged at 9/57. 34 secret-context templates x 32/40/64 x 3: full value kept
+  0/306 -> 6/306. The prefix variant leaks a 12-hex prefix (48 bits) of 234/306
+  and recovers no full SHA, so it was not taken. A bare arrow as a cue also kept
+  `user42 -> <hex>`, so it was dropped. The 244 shared secret vectors stay
+  redacted and the 57 benign ones unchanged; the stored text of all 48,816
+  LongMemEval-100 messages is byte-identical to 0.36.0's.
+- **Tightened after review.** The first version of the rule applied to any 32+
+  hex and had no label or handling-word veto: it kept 126/171 git-context cases
+  but also 27/306 secret-context ones ("release 0.36.0 -> <hex>  # do not
+  share", "branch prod -> <hex>", "PR #12 value: <hex>", at every length).
+  Limiting it to 40/64 hex and adding the two vetoes cost only 32-hex keeps
+  (42/57 -> 9/57); every 40- and 64-hex keep case stayed.
+- **The cost, stated:** a 40/64-hex secret written bare in git context with no
+  label, secret word or handling word near it ("branch prod -> <hex>"; 6 of the
+  306 secret-context cases) is kept in `cue` mode, where 0.36.0 redacted it.
+  `YANTRIKDB_SCRUB_HEX_MODE=strict` redacts it. Records written before this
+  release are not rewritten.
+
+### Measured
+
+Replay of the external bake-off's own harness (roborick/hermes-vault-memory
+`bakeoff/replay.py` at 42d10383, unmodified, reader patched to record the
+context; no LLM) on LXC 120 (4 cores, load 8-9 throughout). Engine 0.30.0,
+0.36.0 from PyPI; every arm's loaded plugin files and engine library checked by
+sha256. Where the write path is the same, arms are asked on copies of one
+ingested store, so those pairs carry no ingest noise. Numbers are from the
+final code (after review).
+
+- **Identifier set** (80 frozen questions on public GitHub history; gold token
+  within the first 8,000 characters of the tool result):
+
+  | Arm | capture | assistant ids /24 | user ids /24 | controls /8 | SHA, cue /8 | SHA, no cue /8 | branch /8 | hits per 8k | chars per hit besides text |
+  |---|---|---|---|---|---|---|---|---|---|
+  | 0.36.0 | user | 3 | 20 | 6 | 7 | 0 | 8 | 6.17 | 737 |
+  | 0.36.0 | conversation | 3 | 20 | 6 | 7 | 0 | 8 | 6.34 | 737 |
+  | scrubber only | user | 3 | 19 | 6 | 7 | 8 | 8 | 6.54 | 737 |
+  | `scores` only | user | 3 | 21 | 6 | 7 | 0 | 8 | 7.86 | 386 |
+  | ledger only | user | same as 0.36.0 | | | | | | | |
+  | ledger only | conversation | 23 | 20 | 8 | 7 | 0 | 8 | 5.11 | 737 |
+  | **0.37.0** | user | 3 | 19 | 6 | 7 | **8** | 8 | **8.47** | **386** |
+  | **0.37.0** | conversation | **23** | 19 | 8 | 7 | **8** | 8 | 6.64 | 386 |
+
+  Paired (wins / losses, exact sign test): ledger section vs 0.36.0 on one
+  store at conversation, identifiers 20 / 0 (p = 2e-6), controls 2 / 0; 0.37.0
+  vs 0.36.0 at conversation 20 / 1 (p = 2e-5) and no-cue SHAs 8 / 0
+  (p = 0.008). Scrubber vs 0.36.0: no-cue SHAs 8 / 0 (p = 0.008); identifiers
+  1 / 2 (p = 1) across separate ingests, inside the noise of 0.36.0 against a
+  second ingest of itself (3 / 1, top-1 text differs on 25 of 80); on one store
+  0.37.0 and the scrubber alone find the same tokens. `scores` vs 0.36.0 on one
+  store: more hits within the cut on 69 questions, fewer on 0. At
+  `capture=user` the replay's 160 contexts are identical to 0.36.0's on the
+  same store (clock-dependent decay floats masked), minus `scores` for the
+  `scores` arm.
+- **LongMemEval-100** (public questions, a fresh store per question; evidence
+  turn found: any turn / every turn / every session; one ingest per question and
+  capture level, all arms asked on copies of it; the scrubber does not change
+  the stored text of these 48,816 messages):
+
+  | Arm | capture | tool | tool, first 8k | automatic | automatic + tool | hits per 8k |
+  |---|---|---|---|---|---|---|
+  | 0.36.0 | user | 86 / 83 / 93 | 84 / 76 / 86 | 84 / 78 / 87 | 86 / 83 / 93 | 5.75 |
+  | **0.37.0** | user | 86 / 83 / 93 | 85 / 79 / 90 | 84 / 78 / 87 | 86 / 83 / 93 | 7.48 |
+  | 0.36.0 | conversation | 85 / 82 / 92 | 84 / 76 / 86 | 93 / 87 / 87 | 94 / 91 / 92 | 5.73 |
+  | ledger only | conversation | 94 / 91 / 93 | 92 / 80 / 84 | 93 / 87 / 87 | 94 / 91 / 93 | 4.41 |
+  | **0.37.0** | conversation | **94 / 91 / 93** | **93 / 85 / 89** | 93 / 87 / 87 | 94 / 91 / 93 | 5.66 |
+
+  0.37.0 loses no question on any line at either level. At conversation: tool
+  any / every turn 9 / 0 each (p = 0.004); first 8k 9 / 0, 9 / 0, 3 / 0; the
+  automatic block is unchanged. At user: first 8k 1 / 0, 3 / 0, 4 / 0. The
+  ledger section alone, with 0.36.0's longer hits, pushes hits out of the 8k
+  window (first 8k: every turn 9 / 5, every session 3 / 5); with `scores` gone
+  it does not.
+- **Tool latency** (tool call only; p50 / p95; host load 8-9 on 4 cores):
+  - LongMemEval-100 at conversation, a fresh process per question, the ledger
+    read beside the main recall: 0.36.0 136 / 231 ms, 0.37.0 130 / 236 ms
+    (median paired difference -2 ms). With the read after the main recall (as
+    first written) it was 132 / 226 -> 154 / 296 ms. At user: 126 / 227 ->
+    121 / 227 ms.
+  - Identifier set at conversation, one warm process, two repeats of 80 on one
+    store: no ledger read 39 / 107 ms, 0.37.0 57 / 97 ms.
+
+## [0.36.0] — 2026-12-15 — automatic recall quotes earlier assistant replies; 2-8x faster rerank; engine 0.30.x
+
+### Upgrade notes
+
+- **Engine 0.30.x is admitted.** The engine range is now
+  `>=0.12.1,!=0.15.0,!=0.15.1,!=0.15.2,<0.31.0` (`pyproject.toml`, both
+  `plugin.yaml` manifests, CI, README badge). Engine 0.30.0 keeps the store
+  schema at v56, so rolling the engine back to 0.29.x works. Checked: the full
+  suite on 0.30.0 (2092 passed, as on 0.29.0), and the bake-off replay below
+  on 0.30.0 at `capture=user` and `capture=conversation`, identical to 0.29.0
+  on every question (0 paired changes on any line).
+
+### Changed — the recall tool's rerank is 2-8x faster at the same quality
+
+- **A small cross-encoder now reads the whole pool, and the full one reads its
+  best 8.** `cross-encoder/ms-marco-TinyBERT-L2-v2` (2 layers, 17.6 MB, full
+  precision, about 17x cheaper per token than MiniLM-L6) scores all
+  `rerank_pool` candidates at 128 tokens (a long one by its head plus the
+  window that best matches the query, as below); `ms-marco-MiniLM-L6-v2`
+  then scores only the 8 it ranks highest, and the other candidates follow below
+  them in the small model's order (`rerank_keep`, default 8; `0` = the full
+  model reads the whole pool, as before). The cost of a cross-encoder is pairs x
+  tokens, so this cuts the full model's work from 50 pairs to 8.
+- **Long memories are read by their head plus the part that matches the query.**
+  The full model's cap is now 128 tokens (`rerank_max_tokens`, was 256). A
+  memory longer than that keeps its first 32 tokens and fills the rest with the
+  window of its text that holds the most query words (each weighted by how rare
+  it is among the candidates); a memory with no query word past its head is cut
+  exactly as before (`rerank_window`, default on). Head-only truncation at 128
+  is what lost to 256 on a real store (14 losses / 4 wins, p = 0.031, every
+  loss an answer past the first 128 tokens); with the window, the full model at
+  128 scored 8 wins / 5 losses against 256 on the same 200 questions, and tied
+  on LongMemEval-S (1 win, 0 losses).
+- **Measured** against the previous default (MiniLM-L6 int8 over the whole pool
+  at 256 tokens), paired, same pools:
+  - LongMemEval-S, 500 questions (470 answerable), raw engine, top_k 10: any@1
+    92.8 -> 92.6 (2 wins / 3 losses, p = 1.0), any@5 98.1 -> 97.4 (1 / 4,
+    p = 0.38), all@5 93.2 -> 92.3 (6 / 10, p = 0.45), all@10 96.0 -> 95.1
+    (4 / 8, p = 0.39). Without rerank, any@1 is 86.8.
+  - A copy of a real store, 200 hand-labelled questions, top_k 5, through the
+    engine's rerank stage: 62.0% -> 62.0% pass (7 wins / 7 losses, p = 1.0).
+  - Time in the rerank stage, p50 / p95, sequential: 16-core desktop
+    213 / 402 ms -> 109 / 152 ms on LongMemEval pools and 714 / 851 ms ->
+    126 / 181 ms on pools length-matched to the real store (median record 293
+    tokens); the same desktop pinned to 4 cores 272 / 465 -> 131 / 185 ms and
+    962 / 1,132 -> 167 / 230 ms; a 4-core 2013 Xeon container (no AVX2, shared
+    with other jobs) 1,572 / 2,292 -> 494 / 692 ms and 4,171 / 4,503 ->
+    545 / 747 ms. Through the engine on the real store, the whole recall call
+    went from 842 / 1,040 ms to 239 / 334 ms (16-core desktop).
+- **It falls back to the old path, never to no rerank.** If the small model
+  cannot be loaded (offline first use, Hub unreachable), the full model reads
+  the whole pool, logged once; a restart retries. If it fails while scoring, the
+  full model scores that call's whole pool. Reranked results still carry
+  `rerank_score`: the full model's logit for the 8 it read; the others get
+  placeholder scores below the lowest of those, in the small model's order.
+- The first tool call now loads two models (the small one adds about 18 MB to
+  the one-time download).
+
+### Added
+
+- **The automatic recall block can quote what the assistant said earlier, when
+  asked.** At `capture=conversation` and `full` (embedded mode, so a ledger
+  exists), when the user's message refers back to something the assistant said
+  ("you recommended…", "remind me…", "what did you say…"), the block gets a
+  separate section after the memory lines, headed "Earlier assistant replies
+  (unconfirmed; what the assistant said, not verified facts):". It holds at most
+  two assistant turns from the ledger (read with `skip_reinforce`), each a
+  query-focused excerpt of at most 300 characters, dated and labelled with its
+  session and turn; the section adds at most 600 characters. The memory lines are
+  built first and never change: the section only uses budget they left within
+  `auto_recall_token_budget`. The ledger read runs on its own thread beside the
+  main-store recall (at most one in flight per provider); if it has not finished
+  within `auto_recall_deadline_ms`, the memory lines are served without it.
+  Nothing is stored. `yantrikdb_stats` reports the outcomes under
+  `auto_recall.assistant_fallback` (`fired`, `skipped_no_cue`,
+  `skipped_deadline`, `empty`, and `skipped_busy` / `skipped_budget` / `failed`
+  when they occur).
+- **When it fires.** Only at `capture=conversation` or `full`, in embedded mode
+  (HTTP mode has no ledger), and only when the user's message matches the
+  recall phrases. The phrase list was written after reading LongMemEval's
+  assistant-evidence questions and fits that wording; it does not fire on
+  identifier questions ("which commit merged PR 412"). At the default
+  `capture=user` nothing changes: no ledger is read and the block is the same.
+- **The recall tool does not read the ledger.** `yantrikdb_recall` without
+  `context` returns the same hits as before at every capture level; only the
+  automatic block gains the section. A host that appends the tool result to the
+  automatic block (as the bake-off's `+tool` reader does) sees the section
+  through the block.
+- **Measured** on the external bake-off's replay harness (roborick/hermes-vault-memory
+  `bakeoff/replay.py`, unmodified; LLM-free evidence presence: an answer-bearing
+  turn counts as found when ~56+ of its characters that occur nowhere else in the
+  haystack appear in what the reader receives), 100 public LongMemEval-S
+  questions, a fresh store per question, engine 0.29.0, against 0.35.1 at the
+  same capture level:
+  - assistant-evidence questions (12): automatic block 2 -> 11 found (9 gained,
+    0 lost, p = 0.004); the other 88: no change on any line; fired on 12 of 100,
+    all of them assistant-evidence questions; block + tool, all 100: 85 -> 95
+    any evidence turn, 82 -> 92 every evidence turn (one of the 10 gains is
+    run-to-run noise in the tool's hits, seen between 0.35.1 runs too).
+  - held out (the 44 assistant-evidence questions of LongMemEval-S that are not
+    in the 100, so not read when the phrases were written): 3 -> 36 of 43
+    (33 gained, 0 lost, p = 2e-10); fired on 40 of 44.
+  - the recall tool alone: unchanged (2 of 12; 3 of 43 held out).
+- **Cost.** The section adds 431-600 characters when it fires. The ledger read
+  runs beside the main recall, so the automatic recall's time (a fresh process
+  per question, 4-core host, 300 asks per arm) went from p50 24.5 / p95 49.3 ms
+  to p50 24.8 / p95 56.7 ms (+7 ms p95, paired bootstrap 95% CI +2 to +22); on
+  the turns where it fires, p95 is 113 ms. No block missed the 250 ms deadline.
+  No new settings.
+
+### Changed — provenance on automatic writes (#147)
+
+- **Who wrote a memory, how, and on what basis are now recorded separately.**
+  Automatic and delegated writes (turn extraction, assistant facts, compression
+  summaries, delegated sub-agent results, MEMORY.md mirroring) store the engine
+  `source` column as `system`; the user's own turn, and facts extracted from it,
+  stay `user`. The author,
+  the mechanism and the evidence basis go in metadata (`author`, `source`,
+  `confidence_basis`). A caller-stated basis on a delegated result is kept.
+- **`yantrikdb_stats` counts shift accordingly.** Counts by source now show
+  automatic writes under `system` where earlier versions counted them as
+  `user`. Existing memories are not rewritten.
+
+### Fixed
+
+- **The `capture` descriptions said the main store stops collecting the user
+  turn at `conversation` and `full`.** That stopped being true in 0.35.1: the
+  main store gets the user turn at every level but `off`. The settings schema,
+  the README table and the code comments now say so.
+
+## [0.35.1] — 2026-12-14 — capture=conversation keeps the user turn in the main store
+
+### Fixed
+
+- **`capture=conversation` and `full` no longer empty the automatic recall block
+  and the plain recall tool.** In 0.35.0 those levels moved the user turn from
+  the main store into the ledger, but the automatic block and `yantrikdb_recall`
+  without `context` read only the main store, and only evidence packs read the
+  ledger. Measured through the external bake-off's own replay harness (100
+  public LongMemEval-S questions, LLM-free check that the answer turn reaches
+  the reader): the answer turn reached the automatic block on 84/100 questions
+  at `capture=user` and on 0/100 at `capture=conversation`; the recall tool
+  86/100 against 0/100. The user turn is now stored in the main store at every
+  level but `off`, as at `user`, and with a ledger it carries
+  `metadata.src` pointing at its ledger record, so `forget_session` also removes
+  it. A user turn is skipped there only when the ledger already holds it under
+  the host's `message_uid`, so a replayed turn is not written twice. Nothing else
+  changes at `user`.
+- **The ledger no longer loses turns from hosts that send one turn per call
+  without `message_uid`.** Without a uid, a message was keyed by (session,
+  position in the slice, role), so every turn of a one-turn slice sat at
+  position 0 under the same key, and only a session's first exchange reached the
+  ledger before session end. A uid-less message is now keyed by (session, role,
+  and a hash of its content, tool calls, tool-call id and name), so it is
+  identified the same way in a one-turn slice and in the full list passed at
+  session end: turns are told apart, a replay deduplicates, and session end does
+  not capture them again. Two identical messages from one role in one session (two
+  separate "yes" turns sent without uids) keep one ledger record; only a uid can
+  tell those apart. The main store keeps both.
+
 ## [0.35.0] — 2026-12-14 — engine 0.29.x, turn recall, secret scrubber, conversation ledger, rerank, provenance, evidence packs
 
 ### Upgrade notes
