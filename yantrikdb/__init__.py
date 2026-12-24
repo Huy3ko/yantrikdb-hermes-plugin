@@ -97,6 +97,7 @@ from .client import (
     unreadable_record,
 )
 from .embedded import make_backend
+from .host_turns import content_text, host_user, snapshot
 from .scrub import HEX_MODES, ScrubError, scrub_or_raise
 
 logger = logging.getLogger(__name__)
@@ -2471,14 +2472,13 @@ class YantrikDBMemoryProvider(MemoryProvider):
             {
                 "key": "capture",
                 "description": (
-                    "How much of each conversation is kept automatically: 'off'; "
-                    "'user' (default: the user turn goes to the main store, as "
-                    "before); 'conversation' (also every user and assistant message "
-                    "in a separate ledger store; the main store still gets the user "
-                    "turn); 'full' (also the scrubbed, clipped tool output). "
-                    "Embedded mode only; HTTP mode behaves as 'user'."
+                    "Embedded mode defaults to 'conversation'. It stores user turns "
+                    "in the main store and scrubbed user and assistant messages in a "
+                    "separate ledger. Choose 'user' to skip the ledger, 'off' to "
+                    "disable turn capture or 'full' to include scrubbed tool output. "
+                    "HTTP mode has no ledger and treats 'conversation' and 'full' as 'user'."
                 ),
-                "default": "user",
+                "default": "conversation",
                 "env_var": "YANTRIKDB_CAPTURE",
             },
             {
@@ -2988,7 +2988,7 @@ class YantrikDBMemoryProvider(MemoryProvider):
     ) -> list[dict[str, Any]]:
         """A private copy of the turn's slice; a synthetic one when the host sent none."""
         if messages:
-            return [dict(m) for m in messages if isinstance(m, dict)]
+            return [snapshot(m) for m in messages if isinstance(m, dict)]
         n = self._ledger_synthetic_turns.get(sid, 0) + 1
         self._ledger_synthetic_turns[sid] = n
         out = []
@@ -4123,6 +4123,7 @@ class YantrikDBMemoryProvider(MemoryProvider):
         *,
         session_id: str = "",
         messages: list[dict[str, Any]] | None = None,
+        turn_author: dict[str, Any] | None = None,
     ) -> None:
         """Persist the user message + run v0.5 Wave B extraction.
 
@@ -4158,54 +4159,48 @@ class YantrikDBMemoryProvider(MemoryProvider):
             self._note_write("sync", "discarded", "empty")
             return
 
-        # Reine Prozess-/Systembenachrichtigungen sind keine User-Aussage.
-        # Klassifiziert wird vor jeder anderen Entscheidung; die Nachricht
-        # bleibt erhalten, aber als Betriebsereignis.
-        from .runtime_noise import classify_origin, classify_runtime
-        runtime = classify_runtime(text)
-        # Herkunft schlägt Textmarker: HeartBeat-Pulse und andere
-        # Plugin-Injektionen tragen keinen Runtime-Marker im Text, aber der
-        # Gateway stempelt ihre Herkunft an die User-Zeile des Transkripts
-        # (platform_message_id = ["plugin", <id>, …] bzw. display_kind).
-        if not runtime.get("runtime") and messages:
-            for _msg in reversed(messages):
-                if isinstance(_msg, dict) and _msg.get("role") == "user":
-                    _origin = classify_origin(_msg, text=text)
-                    if _origin.get("runtime"):
-                        runtime = _origin
-                    break
-
-        # Durable per-message identity, when the host passes the transcript slice. Hermes
-        # mints these (uuid4, payload-independent) and forwards them to providers that
-        # declare the parameter.
-        uid_by_role: dict[str, str] = {}
-        for msg in messages or []:
-            if not isinstance(msg, dict):
-                continue
-            role = msg.get("role")
-            if role not in ("user", "assistant"):
-                continue
-            uid = msg.get("message_uid")
-            # The LAST message of a role is the current event. If it has no uid, the role
-            # has none — an older message's uid must never be adopted for this write.
-            uid_by_role[role] = uid if isinstance(uid, str) and uid else ""
-
         cfg = self._config
         client = self._client
         session_gen = self._session_generation
         snapshot_sid = self._session_id or session_id
         namespace = self._namespace
-        # #161: copied here, on the caller's thread, so the worker never reads a list
-        # the host goes on mutating. Only when a ledger exists: "user" copies nothing.
+        # Snapshot the slice on the caller's thread before the host mutates it.
         ledger_msgs = (
             self._ledger_messages(snapshot_sid, messages, text, (assistant_content or "").strip())
             if ledger is not None else []
         )
+        # Hermes sends the opening prompt separately. A later /steer can
+        # also have role=user. Prefer the row matching the prompt in a
+        # multi-user slice. Otherwise keep the last event (the host may
+        # strip scaffolding or flatten multimodal parts before sync).
+        users = [(i, msg) for i, msg in enumerate(ledger_msgs if ledger is not None else messages or [])
+                 if isinstance(msg, dict) and msg.get("role") == "user"]
+        selected = users[-1] if users else None
+        if len(users) > 1:
+            selected = next(((i, m) for i, m in reversed(users)
+                             if content_text(m.get("content")).strip() == text), selected)
+        current_user = selected[1] if selected else {}
+        uid = current_user.get("message_uid")
+        user_uid = uid if isinstance(uid, str) and uid else ""
+        # Classify the current event before extraction (including confirmation),
+        # verbatim sync and the buffer. Do not delete entries from a transcript:
+        # that would silently make the preceding user the source of this turn.
+        current = dict(current_user, role="user", content=text)
+        if isinstance(turn_author, dict):
+            current["turn_author"] = turn_author
+            if ledger is not None and selected:
+                ledger_msgs[selected[0]]["turn_author"] = dict(turn_author)
+        skipped_user = host_user(current)
+        if skipped_user:
+            text = ""
+            self._note_write("sync", "discarded", "host-generated")
         # #162: this turn's token (writes made during it wait on it) and the keys its
         # user and assistant messages are captured under, so derived writes can point
         # at their records exactly.
         src_token = self._src_binder.close_turn(snapshot_sid) if ledger is not None else 0
-        user_key = ledger.last_key(snapshot_sid, ledger_msgs, "user") if ledger is not None else None
+        user_key = None
+        if ledger is not None and selected and not skipped_user:
+            user_key = ledger.last_key(snapshot_sid, ledger_msgs[:selected[0] + 1], "user")
         asst_key = ledger.last_key(snapshot_sid, ledger_msgs, "assistant") if ledger is not None else None
 
         # Determine §10.1 carve-out before clearing the prior buffer.
@@ -4228,40 +4223,6 @@ class YantrikDBMemoryProvider(MemoryProvider):
             # A transaction already inside the engine cannot be cancelled — it completes,
             # but nothing further is started after the session moved or the provider
             # began tearing down.
-            # 0. Prozess-/Systembenachrichtigung: als Betriebsereignis ablegen,
-            #    nicht als User-Satz. Keine Extraktion, kein Gespraechspuffer —
-            #    beides wuerde aus einem Systemhinweis "Wissen" erzeugen.
-            if runtime["runtime"] and _live():
-                with self._write_span("sync.runtime") as note:
-                    try:
-                        client.remember(
-                            text,
-                            namespace=namespace,
-                            importance=0.05,
-                            domain="runtime",
-                            metadata={
-                                "runtime_event": True,
-                                "runtime_marker": runtime["marker"],
-                                "session_id": snapshot_sid,
-                                "role": "system_notification",
-                                **({"message_uid": uid_by_role["user"]} if uid_by_role.get("user") else {}),
-                                **self._write_scope_metadata(),
-                            },
-                        )
-                        self._record_success()
-                        note("persisted", runtime["marker"])
-                    except YantrikDBAuthError as e:
-                        note("failed", _http_reason(e))
-                        logger.debug("YantrikDB sync_turn runtime unauthorized: %s", e)
-                    except YantrikDBClientError as e:
-                        note("failed", _http_reason(e))
-                        logger.debug("YantrikDB sync_turn runtime rejected: %s", e)
-                    except YantrikDBError as e:
-                        note("unknown", "server")
-                        self._record_failure()
-                        logger.debug("YantrikDB sync_turn runtime failed: %s", e)
-                return
-
             # 0. #161 ledger: every message of the slice not yet captured, any role.
             # First (#162): what is derived from this turn points at its records, so
             # they must exist before the derived writes.
@@ -4308,7 +4269,7 @@ class YantrikDBMemoryProvider(MemoryProvider):
                             metadata={
                                 "session_id": snapshot_sid,
                                 "role": "user",
-                                **({"message_uid": uid_by_role["user"]} if uid_by_role.get("user") else {}),
+                                **({"message_uid": user_uid} if user_uid else {}),
                                 **_src_meta(ledger, snapshot_sid, user_src),
                                 **self._write_scope_metadata(),
                             },
@@ -4368,7 +4329,7 @@ class YantrikDBMemoryProvider(MemoryProvider):
         self._sync_thread.start()
 
         # Track this assistant turn for the next-user-confirmation carve-out.
-        ac = (assistant_content or "").strip()
+        ac = "" if skipped_user else (assistant_content or "").strip()
         if ac:
             self._prior_assistant_by_session[snapshot_sid] = ac
         else:
@@ -7843,7 +7804,7 @@ class YantrikDBMemoryProvider(MemoryProvider):
             return ""
 
         tail = " ".join(
-            (m.get("content") or "") for m in messages[-6:] if isinstance(m, dict)
+            content_text(m.get("content")) for m in messages[-6:] if isinstance(m, dict) and not host_user(m)
         ).strip()
 
         # v0.5 D1: snapshot the gist of the dropped middle.
@@ -7853,7 +7814,7 @@ class YantrikDBMemoryProvider(MemoryProvider):
         # substrate, not the conversation buffer.
         middle = [
             m for m in messages[:-6]
-            if isinstance(m, dict) and m.get("role") in {"user", "assistant"}
+            if isinstance(m, dict) and m.get("role") in {"user", "assistant"} and not host_user(m)
         ]
         if middle and (self._config is None or self._config.compression_gist):
             try:
@@ -7911,7 +7872,7 @@ class YantrikDBMemoryProvider(MemoryProvider):
     def _schedule_ledger_reconcile(self, messages: list[dict[str, Any]], *, reason: str) -> None:
         ledger = self._ledger
         sid = self._session_id
-        msgs = [dict(m) for m in messages if isinstance(m, dict)]
+        msgs = [snapshot(m) for m in messages if isinstance(m, dict)]
         prev = self._sync_thread
 
         def _run() -> None:
@@ -7932,11 +7893,11 @@ class YantrikDBMemoryProvider(MemoryProvider):
         zero new dependencies.
         """
         first_user = next(
-            (m.get("content", "") for m in middle if m.get("role") == "user"),
+            (content_text(m.get("content")) for m in middle if m.get("role") == "user"),
             "",
         )
         last_assistant = next(
-            (m.get("content", "") for m in reversed(middle)
+            (content_text(m.get("content")) for m in reversed(middle)
              if m.get("role") == "assistant"),
             "",
         )

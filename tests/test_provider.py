@@ -346,10 +346,10 @@ class TestToolSchemas:
 
     def test_default_profile_is_core(self, provider_module):
         """v0.10.0 — tool schemas are re-sent every request, so the default
-        surface is the 7 an agent reaches for, not all 18."""
+        surface includes core tools and the embedded session reader."""
         p = provider_module.YantrikDBMemoryProvider()
         names = {s["name"] for s in p.get_tool_schemas()}
-        assert names == set(provider_module.CORE_TOOL_NAMES)
+        assert names == set(provider_module.CORE_TOOL_NAMES) | {"yantrikdb_session"}
 
     def test_full_profile_exposes_everything(self, provider_module, monkeypatch):
         monkeypatch.setenv("YANTRIKDB_TOOL_PROFILE", "full")
@@ -360,7 +360,6 @@ class TestToolSchemas:
             "yantrikdb_skill_search", "yantrikdb_skill_define",
             "yantrikdb_skill_outcome", "yantrikdb_skill_outcomes", "yantrikdb_skill_reify",
             "yantrikdb_packs", "yantrikdb_fleet",
-            "yantrikdb_session",  # follows `capture` (needs a ledger)
         }
         # Set equality above is the real guard: it forbids both a missing and
         # an unexpected tool. A hardcoded count on top of it only adds a
@@ -371,7 +370,15 @@ class TestToolSchemas:
         future tool addition to `core` can't quietly undo it."""
         import json
         p = provider_module.YantrikDBMemoryProvider()
-        core = len(json.dumps(p.get_tool_schemas()))
+        # Bound the entire default payload, including the new session reader.
+        # Local fork delta: the recall schema carries two opt-in fields —
+        # `namespace` and `include_suppressed` — 430 bytes. Upstream v0.38.0
+        # measures 12968 B here; this tree 13398 B. The bound carries that
+        # delta: 13600 B keeps upstream's headroom (~632 B) as the ceiling.
+        assert len(json.dumps(p.get_tool_schemas())) <= 13600
+        # Retain the original savings target for the user-only profile.
+        monkeypatch.setenv("YANTRIKDB_CAPTURE", "user")
+        core = len(json.dumps(provider_module.YantrikDBMemoryProvider().get_tool_schemas()))
         monkeypatch.setenv("YANTRIKDB_TOOL_PROFILE", "full")
         full = len(json.dumps(
             provider_module.YantrikDBMemoryProvider().get_tool_schemas()))
@@ -1094,9 +1101,12 @@ class TestSyncTurn:
         _wait_for_thread(provider._sync_thread)
         mock_client.remember.assert_not_called()
 
-    def test_plugin_injected_turn_is_runtime_by_origin(self, provider, mock_client):
+    def test_plugin_injected_turn_is_host_generated_and_skipped(self, provider, mock_client):
         # HeartBeat-Pulse: der Text trägt keinen Runtime-Marker, aber der Gateway
         # stempelt plugin=heartbeat2 in platform_message_id der User-Zeile.
+        # Seit v0.38.0 entscheidet host_user() (Metadaten zuerst) und der Turn
+        # wird nicht als persönliche Erinnerung geschrieben (ersetzt die frühere
+        # lokale domain="runtime"-Ablage).
         prov = json.dumps(
             ["plugin", "heartbeat2", "agent:main:telegram:dm:694901743", "f" * 32],
             separators=(",", ":"),
@@ -1106,23 +1116,15 @@ class TestSyncTurn:
                "platform_message_id": prov, "display_kind": "internal_notification"}
         provider.sync_turn(content, "antwort", session_id="sess-1", messages=[msg])
         _wait_for_thread(provider._sync_thread)
-        mock_client.remember.assert_called_once()
-        call = mock_client.remember.call_args
-        assert call.kwargs["domain"] == "runtime"
-        assert call.kwargs["importance"] == 0.05
-        assert call.kwargs["metadata"]["runtime_event"] is True
-        assert call.kwargs["metadata"]["runtime_marker"] == "origin:plugin:heartbeat2"
+        mock_client.remember.assert_not_called()
 
-    def test_internal_notification_display_kind_is_runtime_by_origin(self, provider, mock_client):
+    def test_internal_notification_display_kind_is_host_generated_and_skipped(self, provider, mock_client):
         content = "Eine interne Host-Mitteilung"
         msg = {"role": "user", "content": content,
                "display_kind": "internal_notification", "platform_message_id": "130378"}
         provider.sync_turn(content, "antwort", session_id="sess-1", messages=[msg])
         _wait_for_thread(provider._sync_thread)
-        mock_client.remember.assert_called_once()
-        call = mock_client.remember.call_args
-        assert call.kwargs["domain"] == "runtime"
-        assert call.kwargs["metadata"]["runtime_marker"] == "origin:internal_notification"
+        mock_client.remember.assert_not_called()
 
     def test_human_turn_stays_normal(self, provider, mock_client):
         content = "Normale Nachricht von Hugo"
