@@ -1,15 +1,15 @@
 # Deployment pin — the ONE engine wheel this installation was verified against.
 #
 # The repository manifest carries the exact deployment pin (ADR-0146 C2:
-# `>=0.12.1,!=0.15.0,!=0.15.1,!=0.15.2,==0.30.0`). This file is what "run
+# `>=0.12.1,!=0.15.0,!=0.15.1,!=0.15.2,==0.31.0`). This file is what "run
 # here" means, and `tests/test_engine_pin.py` keeps the two from drifting apart.
 #
-# Verified 2026-12-24 by running the plugin test suite against this wheel.
-version = 0.30.0
-wheel   = yantrikdb-0.30.0-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
-sha256  = dae75d31bfdc1119d26d903275de1f35ea6732f4329d2c7a62e5f5e0ff8781f9
-source  = https://pypi.org/pypi/yantrikdb/0.30.0/json
-verified = 2026-12-24
+# Verified 2026-12-26 by the isolated acceptance suite (candidate 0.31.0; deployment pin not moved).
+version = 0.31.0
+wheel   = yantrikdb-0.31.0-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+sha256  = b1611b5a4cc967d74a2033b1b38b79aaeb6d521adc4ea8c2060989c8c7aa5ca2
+source  = https://pypi.org/pypi/yantrikdb/0.31.0/json
+verified = 2026-12-26
 # Role: this file is the suite's expectation ("what was verified"), NOT the
 # deployment truth. The single source of intent for what runs is
 # ~/.hermes/state/engine-pin.json (ADR-0145) with the guard
@@ -20,4 +20,4 @@ verified = 2026-12-24
 # Vela proof: mapped .so sha 7925c033985f9c32 (= this wheel), dist-info 0.30.0,
 # store schema 56, plugin merged v0.38.0 (host_user replaces runtime_noise),
 # yantrikdb_recall works (reranked: false), write path remember→recall→forget ok.
-deployed = yes
+deployed = no

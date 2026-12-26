@@ -54,6 +54,7 @@ def test_maintenance_uses_think_and_keeps_personality_off(
     assert p._run_maintenance(reason="test") is True
     assert client.cycle_calls == 0
     assert client.think_kwargs == {
+        "run_consolidation": False,
         "run_pattern_mining": False,
         "run_personality": False,
     }
