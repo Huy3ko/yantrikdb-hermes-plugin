@@ -1,15 +1,15 @@
 # Deployment pin — the ONE engine wheel this installation was verified against.
 #
 # The repository manifest carries the exact deployment pin (ADR-0146 C2:
-# `>=0.12.1,!=0.15.0,!=0.15.1,!=0.15.2,==0.31.0`). This file is what "run
+# `>=0.12.1,!=0.15.0,!=0.15.1,!=0.15.2,==0.32.0`). This file is what "run
 # here" means, and `tests/test_engine_pin.py` keeps the two from drifting apart.
 #
-# Verified 2026-12-26 by the isolated acceptance suite (candidate 0.31.0; deployment pin not moved).
-version = 0.31.0
-wheel   = yantrikdb-0.31.0-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
-sha256  = b1611b5a4cc967d74a2033b1b38b79aaeb6d521adc4ea8c2060989c8c7aa5ca2
-source  = https://pypi.org/pypi/yantrikdb/0.31.0/json
-verified = 2026-12-26
+# Verified 2027-01-01 by the isolated acceptance suite (candidate 0.32.0; deployment pin not moved).
+version = 0.32.0
+wheel   = yantrikdb-0.32.0-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+sha256  = ea10f1aafb0c476b2ac22e982584d1f50605fab6a0d9f9b92342c18237d32046
+source  = https://pypi.org/pypi/yantrikdb/0.32.0/json
+verified = 2027-01-01
 # Role: this file is the suite's expectation ("what was verified"), NOT the
 # deployment truth. The single source of intent for what runs is
 # ~/.hermes/state/engine-pin.json (ADR-0145) with the guard

@@ -81,9 +81,9 @@ class TestRuntimeDependencies:
         from packaging.requirements import Requirement
         admitted = Requirement(spec).specifier
         # Exact deployment pin (ADR-0146 C2) on the release this suite was run
-        # against: 0.31.0, and nothing above it.
-        assert admitted.contains("0.31.0")
-        assert not admitted.contains("0.32.0")
+        # against: 0.32.0, and nothing above it.
+        assert admitted.contains("0.32.0")
+        assert not admitted.contains("0.33.0")
 
 
 class TestManifestsAgreeWithPyproject:
